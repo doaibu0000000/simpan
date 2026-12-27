@@ -587,23 +587,6 @@ pub fn parse_tikwm_api_json(raw_json: &str, normalized_url: &str) -> Option<RawY
         .and_then(Value::as_f64)
         .filter(|d| d.is_finite() && *d > 0.0);
 
-    let thumbnail = data
-        .get("origin_cover")
-        .or_else(|| data.get("cover"))
-        .or_else(|| data.get("ai_dynamic_cover"))
-        .and_then(Value::as_str)
-        .and_then(resolve_tikwm_media_url);
-
-    let hd_size = data
-        .get("hd_size")
-        .and_then(Value::as_u64)
-        .filter(|&b| b > 0);
-    let sd_size = data.get("size").and_then(Value::as_u64).filter(|&b| b > 0);
-
-    let mut headers = HashMap::new();
-    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
-
-    let mut formats = Vec::new();
     let slide_images: Vec<String> = data
         .get("images")
         .and_then(Value::as_array)
@@ -615,6 +598,32 @@ pub fn parse_tikwm_api_json(raw_json: &str, normalized_url: &str) -> Option<RawY
         })
         .unwrap_or_default();
     let is_photo_slideshow = !slide_images.is_empty();
+
+    // Pada postingan foto/slideshow TikTok, utamakan foto slide pertama (`images[0]` berformat
+    // JPEG standar) sebagai thumbnail agar tidak gagal dekode bila `origin_cover` berformat HEIC/AVIF.
+    let thumbnail = if is_photo_slideshow {
+        slide_images.first().cloned()
+    } else {
+        None
+    }
+    .or_else(|| {
+        data.get("cover")
+            .or_else(|| data.get("origin_cover"))
+            .or_else(|| data.get("ai_dynamic_cover"))
+            .and_then(Value::as_str)
+            .and_then(resolve_tikwm_media_url)
+    });
+
+    let hd_size = data
+        .get("hd_size")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0);
+    let sd_size = data.get("size").and_then(Value::as_u64).filter(|&b| b > 0);
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+
+    let mut formats = Vec::new();
 
     let hd_url = data
         .get("hdplay")
@@ -2648,6 +2657,7 @@ mod tests {
             .expect("Slideshow TikTok harus menyediakan foto JPG + audio");
         assert_eq!(meta.duration, None);
         assert_eq!(meta.ext.as_deref(), Some("jpg"));
+        assert_eq!(meta.thumbnail.as_deref(), Some("https://cdn.example/1.jpg"));
         assert_eq!(meta.formats.len(), 3);
         assert_eq!(meta.formats[0].ext.as_deref(), Some("jpg"));
         assert_eq!(meta.formats[0].vcodec.as_deref(), Some("image"));

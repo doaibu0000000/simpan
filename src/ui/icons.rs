@@ -28,6 +28,7 @@ pub enum IconKind {
     ReloadArrow,
     Play,
     Film,
+    Photo,
     Music,
     AlertTriangle,
     CheckCircle,
@@ -318,6 +319,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             painter.line_segment([p(0.14, 0.60), p(0.30, 0.60)], stroke);
             painter.line_segment([p(0.70, 0.40), p(0.86, 0.40)], stroke);
             painter.line_segment([p(0.70, 0.60), p(0.86, 0.60)], stroke);
+        }
+        IconKind::Photo => {
+            let body = Rect::from_min_max(p(0.14, 0.20), p(0.86, 0.80));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.circle_filled(p(0.34, 0.39), s * 0.065, color);
+            let ridge = vec![
+                p(0.19, 0.76),
+                p(0.44, 0.52),
+                p(0.58, 0.65),
+                p(0.70, 0.50),
+                p(0.83, 0.76),
+            ];
+            painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+                ridge, stroke,
+            )));
         }
         IconKind::Music => {
             painter.line_segment([p(0.40, 0.26), p(0.78, 0.18)], stroke);

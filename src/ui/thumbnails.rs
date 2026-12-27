@@ -22,6 +22,53 @@ const THUMBNAIL_MAX_RETRIES: u8 = 2;
 /// lanskap 16:9 `360×203` (> 2× lebar kotak kartu 136 px), namun 4× lebih hemat RAM (`~285 KB` vs `1,11 MB`).
 const THUMB_MAX_EDGE: u32 = 360;
 
+/// Menghitung ukuran kotak thumbnail adaptif yang proporsional mengikuti rasio asli gambar
+/// (lanskap 16:9, persegi 1:1/4:5, maupun potret 9:16/3:4) dalam batas tinggi yang rapi agar
+/// wajah/teks foto vertikal tidak terpotong parah dan tata letak tetap profesional.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn adaptive_thumbnail_size(
+    tex_size: Option<[usize; 2]>,
+    preferred_portrait: bool,
+    is_card: bool,
+) -> (f32, f32) {
+    let Some([w, h]) = tex_size else {
+        return match (preferred_portrait, is_card) {
+            (true, false) => (62.0, 92.0),
+            (true, true) => (58.0, 84.0),
+            (false, false) => (104.0, 58.0),
+            (false, true) => (104.0, 60.0),
+        };
+    };
+
+    let tw = w.max(1) as f32;
+    let th = h.max(1) as f32;
+    let aspect = tw / th;
+
+    if is_card {
+        if aspect >= 1.22 {
+            (104.0, 60.0)
+        } else if aspect >= 0.82 {
+            let side_w = 68.0_f32;
+            let side_h = (side_w / aspect).clamp(60.0, 80.0).round();
+            (side_w, side_h)
+        } else {
+            let box_h = 84.0_f32;
+            let box_w = (box_h * aspect).clamp(50.0, 68.0).round();
+            (box_w, box_h)
+        }
+    } else if aspect >= 1.22 {
+        (104.0, 58.0)
+    } else if aspect >= 0.82 {
+        let side_w = 74.0_f32;
+        let side_h = (side_w / aspect).clamp(64.0, 86.0).round();
+        (side_w, side_h)
+    } else {
+        let box_h = 92.0_f32;
+        let box_w = (box_h * aspect).clamp(54.0, 74.0).round();
+        (box_w, box_h)
+    }
+}
+
 /// Menghitung koordinat UV center-crop (`UniformToFill`) agar thumbnail potret (9:16) maupun
 /// lanskap (16:9) mengisi kotak target secara utuh tanpa distorsi gepeng/melar.
 pub fn cover_uv_rect(tex_size: [usize; 2], target_w: f32, target_h: f32) -> Rect {
@@ -204,6 +251,31 @@ mod tests {
         let (w, h) = compute_thumbnail_dimensions(576, 1024, THUMB_MAX_EDGE);
         assert_eq!(w, 203);
         assert_eq!(h, 360);
+    }
+
+    #[test]
+    fn adaptive_thumbnail_matches_landscape_square_and_portrait_ratios() {
+        assert_eq!(
+            adaptive_thumbnail_size(Some([1280, 720]), false, false),
+            (104.0, 58.0)
+        );
+        assert_eq!(
+            adaptive_thumbnail_size(Some([1080, 1080]), false, false),
+            (74.0, 74.0)
+        );
+        assert_eq!(
+            adaptive_thumbnail_size(Some([1080, 1920]), true, false),
+            (54.0, 92.0)
+        );
+        assert_eq!(
+            adaptive_thumbnail_size(Some([900, 1200]), true, false),
+            (69.0, 92.0)
+        );
+        assert_eq!(
+            adaptive_thumbnail_size(Some([1080, 1920]), true, true),
+            (50.0, 84.0)
+        );
+        assert_eq!(adaptive_thumbnail_size(None, true, false), (62.0, 92.0));
     }
 
     #[test]

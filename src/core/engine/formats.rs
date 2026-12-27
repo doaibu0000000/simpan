@@ -1291,7 +1291,15 @@ fn parse_single_format(raw: &RawYtDlpFormat) -> Option<RankedFormat> {
         extract_effective_height(raw)
     };
 
-    let resolution = height.map(|h| format!("{h}p"));
+    let resolution = if is_explicit_image {
+        raw.resolution
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        height.map(|h| format!("{h}p"))
+    };
 
     let fps = if is_audio_only {
         None
@@ -2566,5 +2574,60 @@ mod tests {
             .collect();
         assert_eq!(primary_langs, vec!["id", "en"]);
         assert_eq!(catalog.extra_subtitles.len(), 4);
+    }
+
+    #[test]
+    fn structured_catalog_preserves_multi_slide_photo_labels() {
+        let parsed =
+            crate::core::platform::detect_platform_url("https://vt.tiktok.com/ZSt8otBP3").unwrap();
+        let mk_photo = |id: &str, label: &str, url: &str| RawYtDlpFormat {
+            format_id: id.to_string(),
+            ext: Some("jpg".to_string()),
+            protocol: Some("https".to_string()),
+            resolution: Some(label.to_string()),
+            vcodec: Some("image".to_string()),
+            acodec: Some("none".to_string()),
+            url: Some(url.to_string()),
+            ..Default::default()
+        };
+        let raw = RawYtDlpMetadata {
+            id: "7723410605687835905".to_string(),
+            title: Some("Slide pendaki gunung".to_string()),
+            duration: None,
+            thumbnail: Some("https://cdn.example/slide1.jpg".to_string()),
+            ext: Some("jpg".to_string()),
+            formats: vec![
+                mk_photo(
+                    "tikwm-photo-1",
+                    "Foto 1/3",
+                    "https://cdn.example/slide1.jpg",
+                ),
+                mk_photo(
+                    "tikwm-photo-2",
+                    "Foto 2/3",
+                    "https://cdn.example/slide2.jpg",
+                ),
+                mk_photo(
+                    "tikwm-photo-3",
+                    "Foto 3/3",
+                    "https://cdn.example/slide3.jpg",
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let media = normalize_media_info(&raw, &parsed);
+        let catalog = build_structured_quality_catalog(&media);
+
+        let labels: Vec<&str> = catalog
+            .videos
+            .iter()
+            .map(|v| v.resolution_label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Foto 1/3", "Foto 2/3", "Foto 3/3"]);
+        assert!(catalog
+            .videos
+            .iter()
+            .all(|v| v.quality_tag.as_deref() == Some("Foto") && v.container_label == "JPG"));
     }
 }

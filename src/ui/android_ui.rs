@@ -37,7 +37,7 @@ use crate::ui::components::status_pills::PrefetchBadgeState;
 use crate::ui::components::toolbar::{has_multiple_url_lines, ToolbarAction};
 use crate::ui::icons::{paint_icon, paint_refresh_icon, IconKind};
 use crate::ui::theme::{SimpanPalette, ThemeMode};
-use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
+use crate::ui::thumbnails::{adaptive_thumbnail_size, cover_uv_rect, ThumbnailCache};
 
 /// Dimensi ubin latar belakang doodle 1-bit terkompresi zlib dari aplikasi `See`.
 const WALLPAPER_W: usize = 380;
@@ -2272,8 +2272,12 @@ fn show_android_download_card(
             .unwrap_or(0.0)
     };
 
-    const THUMB_W: f32 = 104.0;
-    const THUMB_H: f32 = 62.0;
+    let is_photo_task = task.file_ext.as_deref().is_some_and(|ext| {
+        matches!(
+            ext.trim().to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp"
+        )
+    });
 
     Frame::NONE
         .fill(colors.card_bg)
@@ -2290,27 +2294,36 @@ fn show_android_download_card(
             ui.set_width(card_w);
             ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 1. Baris informasi utama (Thumbnail 104x62 + Judul, URL, Pil, Status)
+            // 1. Baris informasi utama (Thumbnail adaptif + Judul, URL, Pil, Status)
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
+                let loaded_tex = task
+                    .thumbnail_url
+                    .as_deref()
+                    .and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()))
+                    .map(|h| (h.id(), h.size()));
+                let (thumb_w, thumb_h) = adaptive_thumbnail_size(
+                    loaded_tex.map(|(_, sz)| sz),
+                    task.request.platform == Platform::TikTok || is_photo_task,
+                    true,
+                );
+
                 let (thumb_rect, thumb_resp) =
-                    ui.allocate_exact_size(vec2(THUMB_W, THUMB_H), Sense::click());
+                    ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::click());
                 ui.painter()
                     .rect_filled(thumb_rect, CornerRadius::same(8), colors.badge_bg);
 
-                let tex = task
-                    .thumbnail_url
-                    .as_deref()
-                    .and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()));
-                if let Some(handle) = tex {
-                    let uv = cover_uv_rect(handle.size(), THUMB_W, THUMB_H);
+                if let Some((tex_id, tex_size)) = loaded_tex {
+                    let uv = cover_uv_rect(tex_size, thumb_w, thumb_h);
                     ui.painter().add(egui::Shape::Rect(
                         RectShape::filled(thumb_rect, CornerRadius::same(8), Color32::WHITE)
-                            .with_texture(handle.id(), uv),
+                            .with_texture(tex_id, uv),
                     ));
                 } else {
-                    let fallback = if task.request.preset == DownloadQualityPreset::SubtitleOnly {
+                    let fallback = if is_photo_task {
+                        IconKind::Photo
+                    } else if task.request.preset == DownloadQualityPreset::SubtitleOnly {
                         IconKind::Subtitles
                     } else if is_audio_preset(&task.request.preset) {
                         IconKind::Music
@@ -2325,37 +2338,42 @@ fn show_android_download_card(
                     );
                 }
 
-                // Pil durasi pojok kanan bawah thumbnail
-                if task.request.preset != DownloadQualityPreset::SubtitleOnly {
-                    let dur = format_duration(task.duration_seconds)
-                        .unwrap_or_else(|| "00:00".to_string());
-                    let dur_galley = ui.painter().layout_no_wrap(
-                        dur,
-                        FontId::proportional(11.0),
-                        Color32::WHITE,
-                    );
-                    let bw = (dur_galley.size().x + 8.0).max(38.0);
-                    let bh = 18.0;
-                    let brect = Rect::from_min_size(
-                        pos2(
-                            thumb_rect.right() - bw - 4.0,
-                            thumb_rect.bottom() - bh - 4.0,
-                        ),
-                        vec2(bw, bh),
-                    );
-                    ui.painter().rect_filled(
-                        brect,
-                        CornerRadius::same(4),
-                        Color32::from_rgba_unmultiplied(10, 12, 16, 220),
-                    );
-                    ui.painter().galley(
-                        pos2(
-                            brect.center().x - dur_galley.size().x * 0.5,
-                            brect.center().y - dur_galley.size().y * 0.5,
-                        ),
-                        dur_galley,
-                        Color32::WHITE,
-                    );
+                // Pil durasi pojok kanan bawah thumbnail (hanya untuk video/audio berdurasi nyata,
+                // bukan untuk foto `.jpg` agar tidak muncul lencana `00:00` palsu)
+                if !is_photo_task && task.request.preset != DownloadQualityPreset::SubtitleOnly {
+                    if let Some(dur) = task
+                        .duration_seconds
+                        .filter(|&d| d > 0)
+                        .and_then(|d| format_duration(Some(d)))
+                    {
+                        let dur_galley = ui.painter().layout_no_wrap(
+                            dur,
+                            FontId::proportional(10.5),
+                            Color32::WHITE,
+                        );
+                        let min_bw = if thumb_w < 60.0 { 34.0 } else { 38.0 };
+                        let max_bw = (thumb_w - 6.0).max(min_bw);
+                        let bw = (dur_galley.size().x + 8.0).clamp(min_bw, max_bw);
+                        let bh = 18.0;
+                        let bx = (thumb_rect.right() - bw - 4.0).max(thumb_rect.left() + 3.0);
+                        let brect = Rect::from_min_size(
+                            pos2(bx, thumb_rect.bottom() - bh - 4.0),
+                            vec2(bw, bh),
+                        );
+                        ui.painter().rect_filled(
+                            brect,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied(10, 12, 16, 220),
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                brect.center().x - dur_galley.size().x * 0.5,
+                                brect.center().y - dur_galley.size().y * 0.5,
+                            ),
+                            dur_galley,
+                            Color32::WHITE,
+                        );
+                    }
                 }
 
                 if is_completed {
@@ -2367,7 +2385,7 @@ fn show_android_download_card(
                 }
 
                 // Kolom info kanan
-                let info_w = (card_w - THUMB_W - 10.0).max(120.0);
+                let info_w = (card_w - thumb_w - 10.0).max(120.0);
                 let title = task
                     .title
                     .as_deref()

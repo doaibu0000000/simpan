@@ -129,14 +129,28 @@ pub fn fetch_bytes_blocking(
     }
 
     let agent = build_http_agent(proxy_url, timeout);
-    let response = agent
-        .get(parsed.as_str())
-        .header(
-            "Accept",
-            "image/webp,image/png,image/jpeg,image/*,*/*;q=0.8",
-        )
+    let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let mut req = agent.get(parsed.as_str()).header(
+        "Accept",
+        "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
+    );
+    if host_lower.contains("tiktokcdn")
+        || host_lower.contains("tiktok")
+        || host_lower.contains("byteimg")
+    {
+        req = req.header("Referer", "https://www.tiktok.com/");
+    } else if host_lower.contains("cdninstagram") || host_lower.contains("fbcdn") {
+        req = req.header("Referer", "https://www.instagram.com/");
+    }
+    let response = req
         .call()
         .map_err(|err| format!("Gagal mengunduh gambar: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Server gambar menolak permintaan (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
 
     let mut body = response.into_body();
     let mut limited = body.as_reader().take((max_bytes + 1) as u64);

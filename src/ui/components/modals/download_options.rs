@@ -38,6 +38,8 @@ use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::SimpanPalette;
 #[cfg(not(target_os = "android"))]
 use crate::ui::theme::{modal_frame, subtle_box_frame};
+#[cfg(target_os = "android")]
+use crate::ui::thumbnails::adaptive_thumbnail_size;
 use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
 
 /// Pilihan format tunggal yang dipilih pengguna dari modal kualitas.
@@ -561,43 +563,109 @@ pub fn show_download_options_modal(
 
                     let is_playlist_mode = state.playlist.is_some();
                     let is_carousel_mode = !is_playlist_mode && state.carousel_items.len() > 1;
+                    let is_photo_only_media = !is_playlist_mode
+                        && !is_carousel_mode
+                        && !state.catalog.videos.is_empty()
+                        && state
+                            .catalog
+                            .videos
+                            .iter()
+                            .all(|v| v.quality_tag.as_deref() == Some("Foto"));
 
-                    // Header media ringkas: thumbnail + kreator/judul + pil info + tombol tutup 44x44
+                    // Header media ringkas: thumbnail adaptif + kreator/judul + pil info + tombol tutup
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
 
-                        let (thumb_w, thumb_h) = (96.0_f32, 56.0_f32);
-                        let (thumb_rect, _) =
-                            ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::hover());
-                        ui.painter()
-                            .rect_filled(thumb_rect, CornerRadius::same(10), group_bg);
-
-                        let thumb_url = state
-                            .media
-                            .as_ref()
-                            .and_then(|m| m.thumbnail_url.as_deref())
+                        let selected_photo_url = match state.selected {
+                            Some(SelectedOptionKey::Video(idx)) => state
+                                .catalog
+                                .videos
+                                .get(idx)
+                                .filter(|v| v.quality_tag.as_deref() == Some("Foto"))
+                                .and_then(|v| match &v.preset {
+                                    DownloadQualityPreset::Custom(fmt_id) => {
+                                        state.media.as_ref().and_then(|m| {
+                                            m.formats
+                                                .iter()
+                                                .find(|f| f.format_id == *fmt_id)
+                                                .and_then(|f| f.stream_url.as_deref())
+                                        })
+                                    }
+                                    _ => None,
+                                }),
+                            _ => None,
+                        };
+                        let thumb_url = selected_photo_url
+                            .or_else(|| {
+                                state.media.as_ref().and_then(|m| {
+                                    m.thumbnail_url.as_deref().or_else(|| {
+                                        m.formats
+                                            .iter()
+                                            .find(|f| f.vcodec.as_deref() == Some("image"))
+                                            .and_then(|f| f.stream_url.as_deref())
+                                    })
+                                })
+                            })
                             .or_else(|| {
                                 state.playlist.as_ref().and_then(|pl| {
                                     pl.entries.iter().find_map(|e| e.thumbnail_url.as_deref())
                                 })
                             });
-                        if let Some(handle) = thumb_url.and_then(|url| {
-                            thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx())
-                        }) {
-                            let uv = cover_uv_rect(handle.size(), thumb_w, thumb_h);
+                        let fallback_slide_url = state.media.as_ref().and_then(|m| {
+                            m.formats
+                                .iter()
+                                .find(|f| f.vcodec.as_deref() == Some("image"))
+                                .and_then(|f| f.stream_url.as_deref())
+                        });
+                        let mut loaded_tex = thumb_url
+                            .and_then(|url| {
+                                thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx())
+                            })
+                            .map(|h| (h.id(), h.size()));
+                        if loaded_tex.is_none() {
+                            if let Some(url) = fallback_slide_url.filter(|u| Some(*u) != thumb_url)
+                            {
+                                loaded_tex = thumbnails
+                                    .get_or_request(url, proxy_url, runtime, ui.ctx())
+                                    .map(|h| (h.id(), h.size()));
+                            }
+                        }
+
+                        let prefer_portrait = state
+                            .media
+                            .as_ref()
+                            .map(|m| m.platform == Platform::TikTok)
+                            .unwrap_or(false)
+                            || is_photo_only_media;
+                        let (thumb_w, thumb_h) = adaptive_thumbnail_size(
+                            loaded_tex.map(|(_, sz)| sz),
+                            prefer_portrait,
+                            false,
+                        );
+                        let (thumb_rect, _) =
+                            ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::hover());
+                        ui.painter()
+                            .rect_filled(thumb_rect, CornerRadius::same(10), group_bg);
+
+                        if let Some((tex_id, tex_size)) = loaded_tex {
+                            let uv = cover_uv_rect(tex_size, thumb_w, thumb_h);
                             ui.painter().add(egui::Shape::Rect(
                                 RectShape::filled(
                                     thumb_rect,
                                     CornerRadius::same(10),
                                     Color32::WHITE,
                                 )
-                                .with_texture(handle.id(), uv),
+                                .with_texture(tex_id, uv),
                             ));
                         } else {
                             paint_icon(
                                 ui.painter(),
                                 Rect::from_center_size(thumb_rect.center(), vec2(22.0, 22.0)),
-                                IconKind::Film,
+                                if is_photo_only_media {
+                                    IconKind::Photo
+                                } else {
+                                    IconKind::Film
+                                },
                                 text_secondary,
                             );
                         }
@@ -709,15 +777,30 @@ pub fn show_download_options_modal(
                                         &format!("{} video", pl.available_count),
                                     );
                                 } else if let Some(media) = &state.media {
-                                    if let Some(dur) = format_duration(media.duration_seconds) {
-                                        android_dl_meta_pill(ui, tonal_bg, text_secondary, &dur);
+                                    if !is_photo_only_media {
+                                        if let Some(dur) = media
+                                            .duration_seconds
+                                            .filter(|&d| d > 0)
+                                            .and_then(|d| format_duration(Some(d)))
+                                        {
+                                            android_dl_meta_pill(
+                                                ui,
+                                                tonal_bg,
+                                                text_secondary,
+                                                &dur,
+                                            );
+                                        }
                                     }
                                     if android_dl_action_pill(
                                         ui,
                                         tonal_bg,
                                         tonal_pressed,
                                         text_primary,
-                                        "Tonton",
+                                        if is_photo_only_media {
+                                            "Lihat"
+                                        } else {
+                                            "Tonton"
+                                        },
                                     )
                                     .clicked()
                                     {
@@ -1006,8 +1089,23 @@ fn show_android_single_sheet_body(
 ) {
     let card_inner_w = (inner_w - 16.0).max(200.0);
 
-    // Kartu 1: Video
+    // Kartu 1: Video atau Foto / Slideshow (judul bagian menyesuaikan konten aktual)
     if !state.catalog.videos.is_empty() {
+        let all_photos = state
+            .catalog
+            .videos
+            .iter()
+            .all(|v| v.quality_tag.as_deref() == Some("Foto"));
+        let section_title = if all_photos {
+            if state.catalog.videos.len() > 1 {
+                format!("Foto ({} slide)", state.catalog.videos.len())
+            } else {
+                "Foto".to_string()
+            }
+        } else {
+            "Video".to_string()
+        };
+
         Frame::NONE
             .fill(group_bg)
             .corner_radius(CornerRadius::same(16))
@@ -1018,7 +1116,7 @@ fn show_android_single_sheet_body(
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Video")
+                        RichText::new(section_title)
                             .size(12.0)
                             .strong()
                             .color(text_secondary),
