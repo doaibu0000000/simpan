@@ -52,6 +52,7 @@ pub struct SingleFormatChoice {
     pub custom_filename_stem: Option<String>,
     pub file_ext: Option<String>,
     pub format_display: Option<String>,
+    pub thumbnail_url: Option<String>,
     pub direct_plan: Option<FastDownloadPlan>,
 }
 
@@ -62,6 +63,7 @@ pub enum DownloadOptionsAction {
     WatchInBrowser(String),
     LoadFullPlaylist,
     SelectSingle(Box<SingleFormatChoice>),
+    SelectMultiple(Vec<SingleFormatChoice>),
     SelectCarousel {
         items: Vec<CarouselMediaItem>,
         preset: DownloadQualityPreset,
@@ -150,6 +152,8 @@ pub struct DownloadOptionsState {
 
     catalog: StructuredQualityCatalog,
     selected: Option<SelectedOptionKey>,
+    selected_photo_indexes: HashSet<usize>,
+    preview_photo_index: Option<usize>,
     show_extra_subtitles: bool,
     subtitle_filter: String,
     subtitle_mode: SubtitleDownloadMode,
@@ -173,6 +177,8 @@ impl Default for DownloadOptionsState {
             is_loading_playlist: false,
             catalog: StructuredQualityCatalog::default(),
             selected: None,
+            selected_photo_indexes: HashSet::new(),
+            preview_photo_index: None,
             show_extra_subtitles: false,
             subtitle_filter: String::new(),
             subtitle_mode: SubtitleDownloadMode::None,
@@ -206,6 +212,18 @@ impl DownloadOptionsState {
         } else {
             None
         };
+        let is_multi_photo = catalog.videos.len() > 1
+            && catalog
+                .videos
+                .iter()
+                .all(|v| v.quality_tag.as_deref() == Some("Foto"));
+        self.selected_photo_indexes.clear();
+        if is_multi_photo {
+            self.selected_photo_indexes.insert(0);
+            self.preview_photo_index = Some(0);
+        } else {
+            self.preview_photo_index = None;
+        }
         self.catalog = catalog;
         self.show_extra_subtitles = false;
         self.subtitle_filter.clear();
@@ -328,32 +346,153 @@ impl DownloadOptionsState {
         keys
     }
 
+    pub fn is_multi_photo_mode(&self) -> bool {
+        self.catalog.videos.len() > 1
+            && self
+                .catalog
+                .videos
+                .iter()
+                .all(|v| v.quality_tag.as_deref() == Some("Foto"))
+    }
+
+    pub fn toggle_photo_selection(&mut self, idx: usize) {
+        if idx >= self.catalog.videos.len() {
+            return;
+        }
+        self.preview_photo_index = Some(idx);
+        let was_other_kind = !matches!(self.selected, Some(SelectedOptionKey::Video(_)) | None);
+        if was_other_kind {
+            self.selected_photo_indexes.clear();
+            self.selected_photo_indexes.insert(idx);
+            self.selected = Some(SelectedOptionKey::Video(idx));
+            return;
+        }
+        if !self.selected_photo_indexes.remove(&idx) {
+            self.selected_photo_indexes.insert(idx);
+        }
+        if self.selected_photo_indexes.is_empty() {
+            self.selected = None;
+        } else if self.selected_photo_indexes.contains(&idx) {
+            self.selected = Some(SelectedOptionKey::Video(idx));
+        } else if let Some(&first_idx) = self.selected_photo_indexes.iter().min() {
+            self.selected = Some(SelectedOptionKey::Video(first_idx));
+        }
+    }
+
+    pub fn toggle_select_all_photos(&mut self) {
+        let total = self.catalog.videos.len();
+        if total == 0 {
+            return;
+        }
+        let anchor = self.preview_photo_index.filter(|&i| i < total).unwrap_or(0);
+        if self.selected_photo_indexes.len() == total {
+            self.selected_photo_indexes.clear();
+            self.selected_photo_indexes.insert(anchor);
+            self.selected = Some(SelectedOptionKey::Video(anchor));
+        } else {
+            self.selected_photo_indexes = (0..total).collect();
+            self.selected = Some(SelectedOptionKey::Video(anchor));
+        }
+    }
+
+    pub fn build_selected_photo_choices(&self) -> Vec<SingleFormatChoice> {
+        let mut indexes: Vec<usize> = self
+            .selected_photo_indexes
+            .iter()
+            .copied()
+            .filter(|&i| i < self.catalog.videos.len())
+            .collect();
+        indexes.sort_unstable();
+        indexes
+            .into_iter()
+            .filter_map(|idx| self.build_choice_for_key(SelectedOptionKey::Video(idx)))
+            .collect()
+    }
+
+    fn resolve_photo_slide_url(&self, idx: usize) -> Option<&str> {
+        let opt = self.catalog.videos.get(idx)?;
+        if opt.quality_tag.as_deref() != Some("Foto") {
+            return None;
+        }
+        match &opt.preset {
+            DownloadQualityPreset::Custom(fmt_id) => self.media.as_ref().and_then(|m| {
+                m.formats
+                    .iter()
+                    .find(|f| f.format_id == *fmt_id)
+                    .and_then(|f| f.stream_url.as_deref())
+            }),
+            _ => None,
+        }
+    }
+
     fn build_choice_for_key(&self, key: SelectedOptionKey) -> Option<SingleFormatChoice> {
         match key {
             SelectedOptionKey::Video(idx) => {
                 let opt = self.catalog.videos.get(idx)?;
+                let is_photo = opt.quality_tag.as_deref() == Some("Foto");
+                let is_multi_photo = self.is_multi_photo_mode();
                 let is_auto_sub = self
                     .media
                     .as_ref()
                     .and_then(|m| m.subtitles.iter().find(|s| s.lang == self.subtitle_lang))
                     .is_some_and(|s| s.is_auto_generated);
+
+                let slide_suffix = if is_photo && is_multi_photo {
+                    let total = self.catalog.videos.len();
+                    let num = idx + 1;
+                    Some(if total >= 100 {
+                        format!("Slide {num:03}")
+                    } else {
+                        format!("Slide {num:02}")
+                    })
+                } else {
+                    None
+                };
+
+                let mut direct_plan =
+                    if self.subtitle_mode == SubtitleDownloadMode::None || is_photo {
+                        opt.direct_plan.clone()
+                    } else {
+                        None
+                    };
+                let custom_filename_stem = if let Some(ref suffix) = slide_suffix {
+                    if let Some(plan) = direct_plan.as_mut() {
+                        if !plan.filename_stem.contains(" - Slide ") {
+                            plan.filename_stem = format!("{} - {suffix}", plan.filename_stem);
+                        }
+                        Some(plan.filename_stem.clone())
+                    } else {
+                        self.media
+                            .as_ref()
+                            .map(|m| format!("{} - {suffix}", m.title.trim()))
+                    }
+                } else {
+                    None
+                };
+
+                let slide_thumb_url = self.resolve_photo_slide_url(idx).map(ToString::to_string);
+
                 Some(SingleFormatChoice {
                     preset: opt.preset.clone(),
-                    subtitle_mode: self.subtitle_mode,
-                    subtitle_lang: (self.subtitle_mode != SubtitleDownloadMode::None)
-                        .then(|| self.subtitle_lang.clone()),
-                    include_auto_subtitles: is_auto_sub,
-                    custom_filename_stem: None,
+                    subtitle_mode: if is_photo {
+                        SubtitleDownloadMode::None
+                    } else {
+                        self.subtitle_mode
+                    },
+                    subtitle_lang: if is_photo || self.subtitle_mode == SubtitleDownloadMode::None {
+                        None
+                    } else {
+                        Some(self.subtitle_lang.clone())
+                    },
+                    include_auto_subtitles: if is_photo { false } else { is_auto_sub },
+                    custom_filename_stem,
                     file_ext: Some(opt.container_label.to_ascii_lowercase()),
                     format_display: opt
                         .dimensions
                         .clone()
                         .or_else(|| Some(opt.resolution_label.clone())),
-                    direct_plan: if self.subtitle_mode == SubtitleDownloadMode::None {
-                        opt.direct_plan.clone()
-                    } else {
-                        None
-                    },
+                    thumbnail_url: slide_thumb_url,
+                    direct_plan,
                 })
             }
             SelectedOptionKey::Audio(idx) => {
@@ -366,6 +505,7 @@ impl DownloadOptionsState {
                     custom_filename_stem: None,
                     file_ext: Some(opt.format_label.to_ascii_lowercase()),
                     format_display: Some(opt.bitrate_label.clone()),
+                    thumbnail_url: None,
                     direct_plan: opt.direct_plan.clone(),
                 })
             }
@@ -379,6 +519,7 @@ impl DownloadOptionsState {
                     custom_filename_stem: None,
                     file_ext: Some("srt".to_string()),
                     format_display: Some(sub.lang.to_ascii_uppercase()),
+                    thumbnail_url: None,
                     direct_plan: None,
                 })
             }
@@ -392,6 +533,7 @@ impl DownloadOptionsState {
                     custom_filename_stem: None,
                     file_ext: Some("srt".to_string()),
                     format_display: Some(sub.lang.to_ascii_uppercase()),
+                    thumbnail_url: None,
                     direct_plan: None,
                 })
             }
@@ -576,24 +718,17 @@ pub fn show_download_options_modal(
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
 
-                        let selected_photo_url = match state.selected {
-                            Some(SelectedOptionKey::Video(idx)) => state
-                                .catalog
-                                .videos
-                                .get(idx)
-                                .filter(|v| v.quality_tag.as_deref() == Some("Foto"))
-                                .and_then(|v| match &v.preset {
-                                    DownloadQualityPreset::Custom(fmt_id) => {
-                                        state.media.as_ref().and_then(|m| {
-                                            m.formats
-                                                .iter()
-                                                .find(|f| f.format_id == *fmt_id)
-                                                .and_then(|f| f.stream_url.as_deref())
-                                        })
-                                    }
-                                    _ => None,
-                                }),
-                            _ => None,
+                        let selected_photo_url = if state.is_multi_photo_mode() {
+                            state
+                                .preview_photo_index
+                                .and_then(|idx| state.resolve_photo_slide_url(idx))
+                        } else {
+                            match state.selected {
+                                Some(SelectedOptionKey::Video(idx)) => {
+                                    state.resolve_photo_slide_url(idx)
+                                }
+                                _ => None,
+                            }
                         };
                         let thumb_url = selected_photo_url
                             .or_else(|| {
@@ -928,12 +1063,33 @@ pub fn show_download_options_modal(
                             action = DownloadOptionsAction::Close;
                         }
 
+                        let is_multi_photo = state.is_multi_photo_mode();
+                        let selected_photo_count = state.selected_photo_indexes.len();
+                        let total_photo_count = state.catalog.videos.len();
+                        let other_selected = matches!(
+                            state.selected,
+                            Some(
+                                SelectedOptionKey::Audio(_)
+                                    | SelectedOptionKey::PrimarySubtitle(_)
+                                    | SelectedOptionKey::ExtraSubtitle(_)
+                            )
+                        );
                         let (primary_label, primary_enabled) = if is_playlist_mode {
                             let n = state.selected_playlist_ids.len();
                             (format!("Unduh {n} video"), n > 0)
                         } else if is_carousel_mode {
                             let n = state.selected_carousel_indexes.len();
                             (format!("Unduh {n} item"), n > 0)
+                        } else if is_multi_photo && !other_selected {
+                            if selected_photo_count == 0 {
+                                ("Pilih foto".to_string(), false)
+                            } else if selected_photo_count == total_photo_count {
+                                (format!("Unduh semua ({total_photo_count})"), true)
+                            } else if selected_photo_count == 1 {
+                                ("Unduh 1 foto".to_string(), true)
+                            } else {
+                                (format!("Unduh {selected_photo_count} foto"), true)
+                            }
                         } else {
                             ("Unduh".to_string(), state.selected.is_some())
                         };
@@ -1015,6 +1171,16 @@ pub fn show_download_options_modal(
                                     items: chosen,
                                     preset: state.multi_preset.to_preset(),
                                 };
+                            } else if is_multi_photo && !other_selected {
+                                let mut choices = state.build_selected_photo_choices();
+                                if choices.len() == 1 {
+                                    if let Some(only) = choices.pop() {
+                                        action =
+                                            DownloadOptionsAction::SelectSingle(Box::new(only));
+                                    }
+                                } else if !choices.is_empty() {
+                                    action = DownloadOptionsAction::SelectMultiple(choices);
+                                }
                             } else if let Some(choice) =
                                 state.selected.and_then(|k| state.build_choice_for_key(k))
                             {
@@ -1096,12 +1262,17 @@ fn show_android_single_sheet_body(
             .videos
             .iter()
             .all(|v| v.quality_tag.as_deref() == Some("Foto"));
-        let section_title = if all_photos {
-            if state.catalog.videos.len() > 1 {
-                format!("Foto ({} slide)", state.catalog.videos.len())
+        let is_multi_photo = state.is_multi_photo_mode();
+        let total_photos = state.catalog.videos.len();
+        let selected_photos = state.selected_photo_indexes.len();
+        let section_title = if is_multi_photo {
+            if selected_photos >= 2 {
+                format!("Foto ({selected_photos}/{total_photos} dipilih)")
             } else {
-                "Foto".to_string()
+                format!("Foto ({total_photos} slide)")
             }
+        } else if all_photos {
+            "Foto".to_string()
         } else {
             "Video".to_string()
         };
@@ -1112,7 +1283,7 @@ fn show_android_single_sheet_body(
             .inner_margin(Margin::symmetric(8, 8))
             .show(ui, |ui| {
                 ui.set_width(card_inner_w);
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = if is_multi_photo { 4.0 } else { 2.0 };
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
@@ -1121,32 +1292,98 @@ fn show_android_single_sheet_body(
                             .strong()
                             .color(text_secondary),
                     );
+                    if is_multi_photo {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let all_selected = selected_photos == total_photos;
+                            let btn_label = if all_selected {
+                                "Pilih 1"
+                            } else {
+                                "Pilih semua"
+                            };
+                            let btn_fg = if all_selected {
+                                text_primary
+                            } else {
+                                Color32::from_rgb(0x22, 0xD3, 0xEE)
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                btn_label.to_string(),
+                                FontId::proportional(12.0),
+                                btn_fg,
+                            );
+                            let (brect, bresp) = ui.allocate_exact_size(
+                                vec2(galley.size().x + 24.0, 36.0),
+                                Sense::click(),
+                            );
+                            if ui.is_rect_visible(brect) {
+                                let pill_rect = Rect::from_center_size(
+                                    brect.center(),
+                                    vec2(brect.width(), 30.0),
+                                );
+                                let fill = if bresp.is_pointer_button_down_on() {
+                                    Color32::from_rgb(0x32, 0x39, 0x48)
+                                } else {
+                                    tonal_bg
+                                };
+                                ui.painter()
+                                    .rect_filled(pill_rect, CornerRadius::same(9), fill);
+                                ui.painter().text(
+                                    pill_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    btn_label,
+                                    FontId::proportional(12.0),
+                                    btn_fg,
+                                );
+                            }
+                            if bresp.clicked() {
+                                state.toggle_select_all_photos();
+                            }
+                        });
+                    }
                 });
                 ui.add_space(4.0);
 
                 for idx in 0..state.catalog.videos.len() {
-                    let key = SelectedOptionKey::Video(idx);
-                    let is_sel = state.selected == Some(key);
                     let opt = &state.catalog.videos[idx];
                     let main_text = format_video_row_text(
                         &opt.resolution_label,
                         &opt.container_label,
                         opt.estimated_filesize_bytes,
                     );
-                    if paint_android_format_row(
-                        ui,
-                        card_inner_w,
-                        is_sel,
-                        &main_text,
-                        opt.quality_tag.as_deref(),
-                        selected_bg,
-                        accent,
-                        text_primary,
-                        text_secondary,
-                    )
-                    .clicked()
-                    {
-                        state.selected = Some(key);
+                    if is_multi_photo {
+                        let is_checked = state.selected_photo_indexes.contains(&idx);
+                        if paint_android_photo_multi_row(
+                            ui,
+                            card_inner_w,
+                            is_checked,
+                            &main_text,
+                            opt.quality_tag.as_deref(),
+                            selected_bg,
+                            accent,
+                            text_primary,
+                            text_secondary,
+                        )
+                        .clicked()
+                        {
+                            state.toggle_photo_selection(idx);
+                        }
+                    } else {
+                        let key = SelectedOptionKey::Video(idx);
+                        let is_sel = state.selected == Some(key);
+                        if paint_android_format_row(
+                            ui,
+                            card_inner_w,
+                            is_sel,
+                            &main_text,
+                            opt.quality_tag.as_deref(),
+                            selected_bg,
+                            accent,
+                            text_primary,
+                            text_secondary,
+                        )
+                        .clicked()
+                        {
+                            state.selected = Some(key);
+                        }
                     }
                 }
             });
@@ -1194,6 +1431,7 @@ fn show_android_single_sheet_body(
                     )
                     .clicked()
                     {
+                        state.selected_photo_indexes.clear();
                         state.selected = Some(key);
                     }
                 }
@@ -1740,6 +1978,90 @@ fn show_android_playlist_sheet_body(
                 });
             });
         });
+}
+
+#[cfg(target_os = "android")]
+#[allow(clippy::too_many_arguments)]
+fn paint_android_photo_multi_row(
+    ui: &mut Ui,
+    width: f32,
+    checked: bool,
+    primary_text: &str,
+    right_tag: Option<&str>,
+    selected_bg: Color32,
+    accent: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if checked {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(11), selected_bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(11),
+                Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                StrokeKind::Inside,
+            );
+        } else if resp.is_pointer_button_down_on() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(11),
+                Color32::from_rgb(0x25, 0x2A, 0x35),
+            );
+        }
+
+        // Kotak centang modern (18x18 dp, sudut membulat 5 dp)
+        let box_rect =
+            Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(18.0, 18.0));
+        if checked {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(5), accent);
+            let check_rect = Rect::from_center_size(box_rect.center(), vec2(12.0, 12.0));
+            paint_icon(
+                ui.painter(),
+                check_rect,
+                IconKind::Check,
+                Color32::from_rgb(0x06, 0x13, 0x17),
+            );
+        } else {
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.5_f32, Color32::from_rgb(0x5E, 0x68, 0x7C)),
+                StrokeKind::Inside,
+            );
+        }
+
+        let fg = if checked { accent } else { text_primary };
+        let text_right = if right_tag.is_some() {
+            rect.right() - 72.0
+        } else {
+            rect.right() - 12.0
+        };
+        let clip = Rect::from_min_max(
+            pos2(rect.left() + 38.0, rect.top()),
+            pos2(text_right.max(rect.left() + 80.0), rect.bottom()),
+        );
+        ui.painter().with_clip_rect(clip).text(
+            pos2(rect.left() + 40.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            primary_text,
+            FontId::proportional(14.0),
+            fg,
+        );
+        if let Some(tag) = right_tag {
+            ui.painter().text(
+                pos2(rect.right() - 12.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                tag,
+                FontId::proportional(12.0),
+                if checked { accent } else { text_secondary },
+            );
+        }
+    }
+    resp
 }
 
 #[cfg(target_os = "android")]
@@ -3108,4 +3430,126 @@ fn show_multi_preset_selector(
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::{FormatOption, MediaInfo, MediaKind};
+
+    fn make_multi_photo_media(count: usize) -> MediaInfo {
+        let mut formats = Vec::new();
+        for idx in 1..=count {
+            formats.push(FormatOption {
+                format_id: format!("tikwm-photo-{idx}"),
+                label: format!("Foto {idx}/{count} (JPG)"),
+                extension: "jpg".to_string(),
+                resolution: Some(format!("Foto {idx}/{count}")),
+                width: None,
+                height: None,
+                vcodec: Some("image".to_string()),
+                acodec: Some("none".to_string()),
+                bitrate_kbps: None,
+                fps: None,
+                filesize_bytes: None,
+                has_video: true,
+                has_audio: false,
+                is_audio_only: false,
+                stream_url: Some(format!("https://cdn.example/slide_{idx}.jpg")),
+                http_headers: Default::default(),
+                is_direct_http: true,
+            });
+        }
+        formats.push(FormatOption {
+            format_id: "tikwm-music".to_string(),
+            label: "M4A · 128 kbps".to_string(),
+            extension: "m4a".to_string(),
+            resolution: Some("audio only".to_string()),
+            width: None,
+            height: None,
+            vcodec: Some("none".to_string()),
+            acodec: Some("aac".to_string()),
+            bitrate_kbps: Some(128),
+            fps: None,
+            filesize_bytes: None,
+            has_video: false,
+            has_audio: true,
+            is_audio_only: true,
+            stream_url: Some("https://cdn.example/music.m4a".to_string()),
+            http_headers: Default::default(),
+            is_direct_http: true,
+        });
+
+        MediaInfo {
+            id: "7723410605687835905".to_string(),
+            url: "https://vt.tiktok.com/ZStLeyk7d".to_string(),
+            platform: Platform::TikTok,
+            kind: MediaKind::Video,
+            title: "mendaki ke atap jateng".to_string(),
+            uploader: Some("rifalwdryn".to_string()),
+            duration_seconds: None,
+            thumbnail_url: Some("https://cdn.example/slide_1.jpg".to_string()),
+            formats,
+            subtitles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn multi_photo_selection_supports_single_subset_and_select_all_ordered() {
+        let mut state = DownloadOptionsState::default();
+        state.open_media(
+            make_multi_photo_media(4),
+            Vec::new(),
+            Vec::new(),
+            None,
+            SubtitleDownloadMode::None,
+            "id",
+        );
+
+        assert!(state.is_multi_photo_mode());
+        // Bawaan 1 foto pertama terpilih agar langsung bisa unduh 1 foto
+        let initial = state.build_selected_photo_choices();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].format_display.as_deref(), Some("Foto 1/4"));
+        assert_eq!(
+            initial[0].thumbnail_url.as_deref(),
+            Some("https://cdn.example/slide_1.jpg")
+        );
+        assert!(initial[0]
+            .custom_filename_stem
+            .as_deref()
+            .is_some_and(|s| s.ends_with("- Slide 01") && !s.contains("Foto 01")));
+
+        // Tambah pilih slide ke-3
+        state.toggle_photo_selection(2);
+        let pair = state.build_selected_photo_choices();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].format_display.as_deref(), Some("Foto 1/4"));
+        assert_eq!(pair[1].format_display.as_deref(), Some("Foto 3/4"));
+        assert_eq!(
+            pair[1].thumbnail_url.as_deref(),
+            Some("https://cdn.example/slide_3.jpg")
+        );
+
+        // Pilih semua -> 4 slide terurut 01..04 dengan thumbnail masing-masing
+        state.toggle_select_all_photos();
+        let all = state.build_selected_photo_choices();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].format_display.as_deref(), Some("Foto 1/4"));
+        assert_eq!(all[3].format_display.as_deref(), Some("Foto 4/4"));
+        assert!(all[3]
+            .custom_filename_stem
+            .as_deref()
+            .is_some_and(|s| s.ends_with("- Slide 04") && !s.contains("Foto 04")));
+        assert_eq!(
+            all[3].thumbnail_url.as_deref(),
+            Some("https://cdn.example/slide_4.jpg")
+        );
+
+        // Ketuk Pilih 1 -> kembali ke 1 foto (slide terakhir yang dipratinjau: index 2)
+        state.toggle_select_all_photos();
+        let reset = state.build_selected_photo_choices();
+        assert_eq!(reset.len(), 1);
+        assert_eq!(reset[0].format_display.as_deref(), Some("Foto 3/4"));
+    }
 }

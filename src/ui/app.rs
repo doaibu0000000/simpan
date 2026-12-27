@@ -880,14 +880,25 @@ impl SimpanApp {
             }
         }
 
+        let is_photo_choice = choice.file_ext.as_deref().is_some_and(|ext| {
+            matches!(
+                ext.trim().to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
+            )
+        });
+
         let payload = StartDownloadPayload {
             url: media.url,
             output_dir: target_dir,
             preset: choice.preset,
             platform: Some(media.platform),
             title: Some(media.title),
-            thumbnail_url: media.thumbnail_url,
-            duration_seconds: media.duration_seconds,
+            thumbnail_url: choice.thumbnail_url.or(media.thumbnail_url),
+            duration_seconds: if is_photo_choice {
+                None
+            } else {
+                media.duration_seconds
+            },
             file_ext: choice.file_ext,
             format_display: choice.format_display,
             audio_quality: Some(self.settings.default_audio_quality),
@@ -917,6 +928,100 @@ impl SimpanApp {
                     None,
                 );
             }
+        }
+    }
+
+    fn enqueue_multiple_choices(&mut self, choices: Vec<SingleFormatChoice>) {
+        if choices.is_empty() {
+            return;
+        }
+        let Some(media) = self.download_options.media.clone() else {
+            return;
+        };
+        let target_dir = match self.ensure_target_dir() {
+            Ok(dir) => dir,
+            Err(msg) => {
+                self.toasts.push(
+                    ToastTone::Error,
+                    "Folder tujuan tidak valid",
+                    Some(msg),
+                    None,
+                );
+                return;
+            }
+        };
+
+        let norm_url = self
+            .download_options
+            .parsed_url
+            .as_ref()
+            .map(|p| p.normalized_url.clone())
+            .unwrap_or_else(|| media.url.clone());
+
+        self.download_options.close();
+        self.url_text.clear();
+        self.url_error = None;
+        self.prefetch_debounce_candidate = None;
+        self.clipboard_dismissed_url = Some(norm_url);
+        self.clipboard_suggestion = None;
+
+        let sink = self.make_queue_sink();
+        let _enter = self.runtime.enter();
+        let mut enqueued = 0usize;
+        let mut last_err: Option<String> = None;
+
+        for choice in choices {
+            let is_photo_choice = choice.file_ext.as_deref().is_some_and(|ext| {
+                matches!(
+                    ext.trim().to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "webp"
+                )
+            });
+            let payload = StartDownloadPayload {
+                url: media.url.clone(),
+                output_dir: target_dir.clone(),
+                preset: choice.preset,
+                platform: Some(media.platform),
+                title: Some(media.title.clone()),
+                thumbnail_url: choice.thumbnail_url.or_else(|| media.thumbnail_url.clone()),
+                duration_seconds: if is_photo_choice {
+                    None
+                } else {
+                    media.duration_seconds
+                },
+                file_ext: choice.file_ext,
+                format_display: choice.format_display,
+                audio_quality: Some(self.settings.default_audio_quality),
+                custom_filename_stem: choice.custom_filename_stem,
+                embed_subtitles: false,
+                subtitle_mode: Some(choice.subtitle_mode),
+                subtitle_lang: choice.subtitle_lang,
+                include_auto_subtitles: choice.include_auto_subtitles,
+                embed_metadata: Some(self.settings.embed_metadata),
+                embed_thumbnail: Some(self.settings.embed_thumbnail),
+                playlist_items: None,
+                direct_plan: choice.direct_plan,
+                pending_hydration: None,
+            };
+
+            match prepare_enqueue_spec_with_settings(&payload, Some(&self.settings))
+                .and_then(|spec| self.queue.enqueue(spec, sink.clone()))
+            {
+                Ok(_) => enqueued += 1,
+                Err(err) => last_err = Some(err.user_message()),
+            }
+        }
+
+        if enqueued > 0 {
+            self.toasts.push(
+                ToastTone::Info,
+                format!("Mengunduh {enqueued} foto"),
+                None,
+                None,
+            );
+        } else if let Some(msg) = last_err {
+            self.toasts
+                .push(ToastTone::Error, "Gagal memulai unduhan", Some(msg), None);
         }
     }
 
@@ -2462,6 +2567,9 @@ impl SimpanApp {
             }
             DownloadOptionsAction::LoadFullPlaylist => self.load_playlist_from_modal(),
             DownloadOptionsAction::SelectSingle(choice) => self.enqueue_single_choice(*choice),
+            DownloadOptionsAction::SelectMultiple(choices) => {
+                self.enqueue_multiple_choices(choices);
+            }
             DownloadOptionsAction::SelectCarousel { items, preset } => {
                 self.enqueue_carousel_items(items, preset);
             }

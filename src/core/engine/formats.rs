@@ -254,7 +254,12 @@ pub fn build_structured_quality_catalog(media: &MediaInfo) -> StructuredQualityC
     let total_images = raw_images.len();
     for (idx, img) in raw_images.iter().enumerate() {
         let stem = if total_images > 1 {
-            format!("{default_stem} - Slide {}", idx + 1)
+            let num = idx + 1;
+            if total_images >= 100 {
+                format!("{default_stem} - Slide {num:03}")
+            } else {
+                format!("{default_stem} - Slide {num:02}")
+            }
         } else {
             default_stem.clone()
         };
