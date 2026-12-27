@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 
 use crate::core::dependencies::{find_binary_in_path, YT_DLP_BINARY};
@@ -458,6 +460,21 @@ pub async fn fetch_raw_metadata_with_binary_options(
 }
 
 /// Menjalankan inspeksi metadata `yt-dlp` secara async dengan dukungan `proxy_url` serta cookies opsional.
+#[cfg(target_os = "android")]
+pub async fn fetch_raw_metadata_with_binary_full_options(
+    _binary: &Path,
+    _url: &str,
+    _allow_multi_media: bool,
+    _proxy_url: Option<&str>,
+    _cookies_from_browser: Option<&str>,
+    _cookies_file: Option<&str>,
+    _timeout: Duration,
+) -> Result<RawYtDlpMetadata, EngineError> {
+    Err(EngineError::YtDlpNotFound)
+}
+
+/// Menjalankan inspeksi metadata `yt-dlp` secara async dengan dukungan `proxy_url` serta cookies opsional.
+#[cfg(not(target_os = "android"))]
 pub async fn fetch_raw_metadata_with_binary_full_options(
     binary: &Path,
     url: &str,
@@ -1302,6 +1319,7 @@ pub async fn fetch_public_threads_metadata_fallback(
     parse_public_threads_html(&html, post_url)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn spawn_with_etxtbsy_retry(
     binary: &Path,
     args: &[String],

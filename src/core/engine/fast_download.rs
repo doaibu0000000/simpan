@@ -13,11 +13,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 use tokio::sync::Notify;
 
@@ -108,12 +110,14 @@ fn shared_download_agent(proxy_url: Option<&str>) -> ureq::Agent {
 }
 
 /// Menutup dan melepas seluruh pool koneksi TLS unduhan yang sedang menganggur ketika tidak ada
-/// unduhan aktif, sehingga RAM langsung kembali ke level minimal (~4–6 MB).
+/// unduhan aktif, sehingga RAM dan cache staging langsung kembali ke level minimal.
 pub fn release_idle_download_pools() {
     if ACTIVE_FAST_DOWNLOADS.load(Ordering::Acquire) == 0 {
         if let Ok(mut guard) = SHARED_DOWNLOAD_AGENT.lock() {
             *guard = None;
         }
+        #[cfg(target_os = "android")]
+        crate::core::android_bridge::android_cleanup_staging_dir();
     }
 }
 
@@ -1888,6 +1892,7 @@ fn download_single_chunk(
     ))
 }
 
+#[cfg(not(target_os = "android"))]
 fn resolve_ffmpeg_executable(location: &Path) -> PathBuf {
     if location.is_dir() {
         #[cfg(windows)]
@@ -1902,6 +1907,7 @@ fn resolve_ffmpeg_executable(location: &Path) -> PathBuf {
 }
 
 /// Menggabungkan berkas Video + Audio secara instan tanpa re-encoding (`-c copy -movflags +faststart`).
+#[cfg(not(target_os = "android"))]
 async fn run_ffmpeg_remux(
     ffmpeg: &Path,
     video_path: &Path,
@@ -1937,6 +1943,7 @@ async fn run_ffmpeg_remux(
 }
 
 /// Mengonversi stream audio yang sudah diunduh menjadi MP3 VBR / M4A langsung lewat FFmpeg.
+#[cfg(not(target_os = "android"))]
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_audio_transcode(
     ffmpeg: &Path,
@@ -1989,6 +1996,7 @@ async fn run_ffmpeg_audio_transcode(
     run_ffmpeg_child(cmd, cancel_token).await
 }
 
+#[cfg(not(target_os = "android"))]
 async fn run_ffmpeg_child(
     mut cmd: Command,
     mut cancel_token: Option<CancelToken>,

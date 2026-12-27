@@ -20,7 +20,7 @@ use crate::core::engine::metadata::{
     decode_html_entities, extract_meta_tag_content, is_allowed_meta_cdn_image_url,
     is_allowed_meta_cdn_video_url, parse_public_threads_html, RawYtDlpFormat, RawYtDlpMetadata,
 };
-use crate::core::http::{build_http_agent, build_platform_tls_config};
+use crate::core::http::{build_http_agent, finalize_agent};
 #[cfg(not(target_os = "android"))]
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
@@ -108,10 +108,7 @@ pub fn release_idle_social_pools() {
 }
 
 fn build_no_redirect_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::Agent {
-    let tls = build_platform_tls_config();
-
     let mut builder = ureq::Agent::config_builder()
-        .tls_config(tls)
         .no_delay(true)
         .max_idle_connections(4)
         .max_idle_connections_per_host(2)
@@ -129,7 +126,7 @@ fn build_no_redirect_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::
         }
     }
 
-    builder.build().into()
+    finalize_agent(builder)
 }
 
 fn shared_redirect_agent() -> ureq::Agent {

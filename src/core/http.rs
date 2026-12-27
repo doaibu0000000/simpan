@@ -9,6 +9,7 @@ use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(not(target_os = "android"))]
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::core::storage::settings::validate_proxy_url;
@@ -16,34 +17,46 @@ use crate::core::storage::settings::validate_proxy_url;
 /// User-Agent ringkas dan wajar untuk permintaan HTTP publik.
 const USER_AGENT: &str = "Simpan/2.0 (Rust; Desktop)";
 
-/// Membangun konfigurasi TLS optimal sesuai sistem operasi:
-/// - Desktop (Windows/macOS/Linux): TLS bawaan OS (`NativeTls` + `PlatformVerifier`).
-/// - Android: `Rustls` murni Rust + `WebPki` tanpa dependensi `libssl.so` eksternal.
+/// Membangun konfigurasi TLS bawaan OS untuk desktop (`NativeTls` + `PlatformVerifier`).
+#[cfg(not(target_os = "android"))]
 pub(crate) fn build_platform_tls_config() -> TlsConfig {
+    TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build()
+}
+
+/// Menyelesaikan pembangunan `ureq::Agent` memakai transport TLS bawaan OS:
+/// - Desktop: `NativeTls` + `PlatformVerifier`.
+/// - Android: `javax.net.ssl.SSLSocketFactory` (Conscrypt/BoringSSL bawaan Android) tanpa
+///   crate `rustls`/`ring`/`webpki-roots` tambahan.
+pub(crate) fn finalize_agent(
+    builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+) -> ureq::Agent {
     #[cfg(target_os = "android")]
     {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::WebPki)
-            .build()
+        use ureq::unversioned::resolver::DefaultResolver;
+        use ureq::unversioned::transport::{Connector, TcpConnector};
+
+        let config = builder.build();
+        let connector =
+            ().chain(crate::core::android_bridge::AndroidConscryptConnector)
+                .chain(TcpConnector::default());
+        ureq::Agent::with_parts(config, connector, DefaultResolver::default())
     }
     #[cfg(not(target_os = "android"))]
     {
-        TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
+        builder
+            .tls_config(build_platform_tls_config())
             .build()
+            .into()
     }
 }
 
 /// Membangun `ureq::Agent` dengan TLS optimal, batas waktu, batas redirect aman,
 /// dan dukungan proxy opsional.
 pub fn build_http_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::Agent {
-    let tls = build_platform_tls_config();
-
     let mut builder = ureq::Agent::config_builder()
-        .tls_config(tls)
         .no_delay(true)
         .max_idle_connections(6)
         .max_idle_connections_per_host(2)
@@ -60,16 +73,13 @@ pub fn build_http_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::Age
         }
     }
 
-    builder.build().into()
+    finalize_agent(builder)
 }
 
 /// Membangun `ureq::Agent` throughput ekstrem untuk mesin unduhan paralel (16 koneksi Keep-Alive
 /// per host CDN, `TCP_NODELAY`, timeout per-read agar berkas besar tidak terputus).
 pub fn build_high_throughput_agent(proxy_url: Option<&str>) -> ureq::Agent {
-    let tls = build_platform_tls_config();
-
     let mut builder = ureq::Agent::config_builder()
-        .tls_config(tls)
         .no_delay(true)
         .max_idle_connections(24)
         .max_idle_connections_per_host(16)
@@ -88,7 +98,7 @@ pub fn build_high_throughput_agent(proxy_url: Option<&str>) -> ureq::Agent {
         }
     }
 
-    builder.build().into()
+    finalize_agent(builder)
 }
 
 /// Mengambil konten teks/HTML publik dengan batas ukuran agar memori tetap sangat ringan.
@@ -132,20 +142,18 @@ fn shared_thumbnail_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::A
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get_or_insert_with(|| {
-            let tls = build_platform_tls_config();
-            ureq::Agent::config_builder()
-                .tls_config(tls)
-                .no_delay(true)
-                .max_idle_connections(16)
-                .max_idle_connections_per_host(8)
-                .max_idle_age(Duration::from_secs(20))
-                .timeout_connect(Some(Duration::from_secs(5)))
-                .timeout_recv_response(Some(Duration::from_secs(8)))
-                .timeout_global(Some(timeout))
-                .max_redirects(5)
-                .user_agent(USER_AGENT)
-                .build()
-                .into()
+            finalize_agent(
+                ureq::Agent::config_builder()
+                    .no_delay(true)
+                    .max_idle_connections(16)
+                    .max_idle_connections_per_host(8)
+                    .max_idle_age(Duration::from_secs(20))
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .timeout_recv_response(Some(Duration::from_secs(8)))
+                    .timeout_global(Some(timeout))
+                    .max_redirects(5)
+                    .user_agent(USER_AGENT),
+            )
         })
         .clone()
 }

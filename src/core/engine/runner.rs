@@ -1,25 +1,38 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use crate::core::engine::download::{
-    build_download_args, build_download_args_for_direct_stream, DownloadCommandOptions,
-};
+use crate::core::engine::download::DownloadCommandOptions;
+#[cfg(not(target_os = "android"))]
+use crate::core::engine::download::{build_download_args, build_download_args_for_direct_stream};
 use crate::core::engine::fast_download::{run_fast_download, FastDownloadError, HydrationState};
 use crate::core::engine::formats::resolve_fast_plan_from_formats;
+#[cfg(not(target_os = "android"))]
 use crate::core::engine::metadata::{
     classify_ytdlp_stderr, fetch_public_threads_metadata_fallback, DEFAULT_METADATA_TIMEOUT,
 };
+#[cfg(not(target_os = "android"))]
 use crate::core::engine::progress::{parse_engine_output_line, ParsedEngineLine};
 use crate::core::engine::EngineError;
+#[cfg(not(target_os = "android"))]
 use crate::core::filesystem::finalize_unique_temp_file;
-use crate::core::models::{DownloadProgress, DownloadStatus, Platform};
+#[cfg(not(target_os = "android"))]
+use crate::core::models::Platform;
+use crate::core::models::{DownloadProgress, DownloadStatus};
+#[cfg(not(target_os = "android"))]
 use crate::core::platform::detect_platform_url;
 
 /// Nama channel event Tauri untuk pembaruan progress unduhan real-time.
@@ -144,6 +157,7 @@ fn cancelled_outcome(task_id: &str, sink: &dyn DownloadEventSink) -> DownloadExe
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn terminate_child_process(
     child: &mut tokio::process::Child,
     stderr_handle: tokio::task::JoinHandle<String>,
@@ -192,7 +206,9 @@ pub async fn run_download_with_binary_cancellable(
         return Ok(cancelled_outcome(task_id, sink));
     }
 
+    #[cfg(not(target_os = "android"))]
     let args = build_download_args(options)?;
+    #[cfg(not(target_os = "android"))]
     let is_threads_url = detect_platform_url(&options.url)
         .map(|p| p.platform == Platform::Threads)
         .unwrap_or(false);
@@ -319,7 +335,7 @@ pub async fn run_download_with_binary_cancellable(
 
     #[cfg(target_os = "android")]
     {
-        let _ = (binary, args, is_threads_url);
+        let _ = binary;
         let err_msg = "Media ini belum memiliki stream langsung publik untuk Android. Coba pilih kualitas MP4/M4A lain.".to_string();
         sink.on_status(DownloadStatusEvent {
             task_id: task_id.to_string(),
@@ -448,6 +464,7 @@ impl Drop for YtDlpStagingGuard {
 
 /// Memindahkan seluruh berkas jadi dari folder staging `yt-dlp` ke `final_dir` dengan penomoran
 /// otomatis `(1)`, `(2)`, dst. bila file bernama sama sudah ada di folder tujuan.
+#[cfg(not(target_os = "android"))]
 fn promote_staged_files_with_unique_names(
     staging_dir: &Path,
     final_dir: &Path,
@@ -502,6 +519,7 @@ fn promote_staged_files_with_unique_names(
         .or_else(|| reported_path.map(ToString::to_string))
 }
 
+#[cfg(not(target_os = "android"))]
 async fn run_download_args_once(
     task_id: &str,
     binary: &Path,
@@ -676,6 +694,7 @@ async fn run_download_args_once(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 async fn spawn_download_process(
     binary: &Path,
     args: &[String],

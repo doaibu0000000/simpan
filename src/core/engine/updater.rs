@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
+#[cfg(not(target_os = "android"))]
 use tokio::time::timeout;
 
 use crate::core::dependencies::{
@@ -474,6 +477,16 @@ pub fn classify_update_output(
     )
 }
 
+#[cfg(target_os = "android")]
+async fn run_command_capture(
+    _binary: &Path,
+    _args: &[&str],
+    _timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    Err("Subproses eksternal tidak tersedia di Android.".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
 async fn run_command_capture(
     binary: &Path,
     args: &[&str],

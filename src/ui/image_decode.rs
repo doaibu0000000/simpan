@@ -5,7 +5,9 @@
 //!   `HighQualityCubic` tanpa menanamkan ratusan KB kodek `zune-jpeg` / `moxcms` / `png`
 //!   ke dalam biner, dilengkapi fallback murni Rust `image-webp` bila sistem belum memiliki
 //!   ekstensi WebP Microsoft.
-//! - **macOS, Linux, & Android:** Memakai pustaka `image` (PNG, JPEG, WebP) dengan filter bilinear `Triangle`.
+//! - **Android:** Memakai `android.graphics.BitmapFactory` dan `libjnigraphics.so` bawaan OS
+//!   untuk dekode JPEG/PNG/WebP/HEIC berakselerasi NEON tanpa crate kodek gambar tambahan.
+//! - **macOS & Linux:** Memakai pustaka `image` (PNG, JPEG, WebP) dengan filter bilinear `Triangle`.
 
 /// Menghitung dimensi target thumbnail proporsional agar sisi terpanjang tidak melebihi
 /// `max_edge` tanpa pernah membesarkan (*upscale*) gambar kecil.
@@ -37,13 +39,18 @@ pub fn decode_rgba_image(
         windows_decode::decode_rgba_windows(bytes, max_edge)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        crate::core::android_bridge::android_decode_rgba_image(bytes, max_edge)
+    }
+
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         unix_decode::decode_rgba_unix(bytes, max_edge)
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "android")))]
 mod unix_decode {
     use image::imageops::FilterType;
 

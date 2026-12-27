@@ -120,7 +120,7 @@ mod imp {
         let Ok(vm) = (unsafe { JavaVM::from_raw(vm_ptr.cast()) }) else {
             return;
         };
-        let (activity_global, api_level, sys_cutout_mask, ime_mask) = {
+        let (activity_global, api_level, sys_cutout_mask, ime_mask, cache_dir_opt) = {
             let Ok(mut env) = vm.attach_current_thread() else {
                 return;
             };
@@ -133,6 +133,27 @@ mod imp {
                 .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
                 .and_then(|v| v.i())
                 .unwrap_or(29);
+            clear_exc(&mut env);
+
+            // Ambil direktori cache resmi Android (`getCacheDir()`) agar berkas `.part`
+            // sementara tidak pernah menumpuk di `Data pengguna` permanen.
+            let cache_dir_opt = env
+                .call_method(&activity_local, "getCacheDir", "()Ljava/io/File;", &[])
+                .and_then(|v| v.l())
+                .ok()
+                .filter(|obj| !obj.is_null())
+                .and_then(|file_obj| {
+                    env.call_method(&file_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])
+                        .and_then(|v| v.l())
+                        .ok()
+                        .filter(|s| !s.is_null())
+                        .and_then(|s| {
+                            let jstr = JString::from(s);
+                            env.get_string(&jstr)
+                                .ok()
+                                .map(|js| PathBuf::from(String::from(js)))
+                        })
+                });
             clear_exc(&mut env);
 
             // Cache konstanta bitmask WindowInsets.Type sekali saat start (nol lookup berulang per frame)
@@ -162,20 +183,33 @@ mod imp {
                 (7 | 128, 8)
             };
 
-            (activity_global, api_level, sys_cutout_mask, ime_mask)
+            (
+                activity_global,
+                api_level,
+                sys_cutout_mask,
+                ime_mask,
+                cache_dir_opt,
+            )
         };
 
         let base_internal = internal_data_path.unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
         let config_dir = base_internal.join("Simpan");
-        let staging_dir = base_internal.join("staging");
-        let _ = fs::create_dir_all(&config_dir);
-        let _ = fs::create_dir_all(&staging_dir);
+        let legacy_staging_dir = base_internal.join("staging");
+        let staging_dir = cache_dir_opt
+            .as_ref()
+            .map(|c| c.join("staging"))
+            .unwrap_or_else(|| legacy_staging_dir.clone());
 
-        let external_downloads_dir = external_data_path.map(|p| {
-            let d = p.join("Download");
-            let _ = fs::create_dir_all(&d);
-            d
-        });
+        let _ = fs::create_dir_all(&config_dir);
+        // Bersihkan seluruh berkas sementara `.part` yatim dari sesi sebelumnya (termasuk folder
+        // `files/staging` lama) agar Data pengguna & Cache selalu kembali ke hitungan KB.
+        if legacy_staging_dir != staging_dir && legacy_staging_dir.exists() {
+            let _ = fs::remove_dir_all(&legacy_staging_dir);
+        }
+        purge_directory_contents(&staging_dir);
+        purge_stale_tmp_files(&config_dir);
+
+        let external_downloads_dir = external_data_path.map(|p| p.join("Download"));
 
         let _ = ANDROID_RUNTIME.set(AndroidRuntime {
             vm,
@@ -187,6 +221,44 @@ mod imp {
             sys_cutout_mask,
             ime_mask,
         });
+    }
+
+    fn purge_directory_contents(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        let _ = fs::remove_dir(dir);
+    }
+
+    fn purge_stale_tmp_files(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    /// Menghapus seluruh berkas sementara di folder staging Android saat tidak ada unduhan aktif.
+    pub fn android_cleanup_staging_dir() {
+        if let Some(rt) = ANDROID_RUNTIME.get() {
+            purge_directory_contents(&rt.staging_dir);
+        }
     }
 
     fn clear_exc(env: &mut JNIEnv<'_>) {
@@ -1623,6 +1695,1016 @@ mod imp {
             clear_exc(&mut env);
             let _ = env.call_method(self.track.as_obj(), "release", "()V", &[]);
             clear_exc(&mut env);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dekoder Gambar Native Android (`BitmapFactory` + `libjnigraphics.so`)
+    // Menggantikan crate `image`/`zune-jpeg`/`png`/`image-webp` di Android
+    // agar ukuran binary jauh lebih ramping sekaligus berakselerasi NEON & HEIC.
+    // -----------------------------------------------------------------------
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AndroidBitmapInfo {
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: i32,
+        flags: u32,
+    }
+
+    const ANDROID_BITMAP_FORMAT_RGBA_8888: i32 = 1;
+
+    #[link(name = "jnigraphics")]
+    extern "C" {
+        fn AndroidBitmap_getInfo(
+            env: *mut c_void,
+            jbitmap: *mut c_void,
+            info: *mut AndroidBitmapInfo,
+        ) -> i32;
+        fn AndroidBitmap_lockPixels(
+            env: *mut c_void,
+            jbitmap: *mut c_void,
+            addr_ptr: *mut *mut c_void,
+        ) -> i32;
+        fn AndroidBitmap_unlockPixels(env: *mut c_void, jbitmap: *mut c_void) -> i32;
+    }
+
+    fn recycle_bitmap(env: &mut JNIEnv<'_>, bmp: &JObject<'_>) {
+        if !bmp.is_null() {
+            let _ = env.call_method(bmp, "recycle", "()V", &[]);
+            clear_exc(env);
+        }
+    }
+
+    /// Mendekode payload JPEG/PNG/WebP/GIF/HEIC memakai `BitmapFactory` bawaan Android
+    /// lalu menyalin piksel RGBA8 langsung lewat `AndroidBitmap_lockPixels`.
+    pub fn android_decode_rgba_image(
+        bytes: &[u8],
+        max_edge: Option<u32>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let rt = ANDROID_RUNTIME
+            .get()
+            .ok_or_else(|| "Runtime Android belum siap.".to_string())?;
+        let mut env = rt
+            .vm
+            .attach_current_thread()
+            .map_err(|e| format!("Gagal attach JNI untuk dekode gambar: {e}"))?;
+
+        let outer = env.with_local_frame(
+            24,
+            |env| -> jni::errors::Result<Result<(u32, u32, Vec<u8>), String>> {
+                let Ok(jbytes) = env.byte_array_from_slice(bytes) else {
+                    clear_exc(env);
+                    return Ok(Err("Gagal menyalin buffer gambar ke JNI.".to_string()));
+                };
+                let byte_len = bytes.len().min(i32::MAX as usize) as i32;
+
+                let Ok(opts) = env.new_object("android/graphics/BitmapFactory$Options", "()V", &[])
+                else {
+                    clear_exc(env);
+                    return Ok(Err("Gagal membuat BitmapFactory.Options.".to_string()));
+                };
+                let Ok(argb8888) = env
+                    .get_static_field(
+                        "android/graphics/Bitmap$Config",
+                        "ARGB_8888",
+                        "Landroid/graphics/Bitmap$Config;",
+                    )
+                    .and_then(|v| v.l())
+                else {
+                    clear_exc(env);
+                    return Ok(Err("Gagal membaca Bitmap.Config.ARGB_8888.".to_string()));
+                };
+                let _ = env.set_field(
+                    &opts,
+                    "inPreferredConfig",
+                    "Landroid/graphics/Bitmap$Config;",
+                    JValue::Object(&argb8888),
+                );
+                clear_exc(env);
+
+                let mut target_dims: Option<(u32, u32)> = None;
+                let mut in_sample_size: i32 = 1;
+
+                if let Some(limit) = max_edge.filter(|&l| l > 0) {
+                    let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(1));
+                    let _ = env.call_static_method(
+                        "android/graphics/BitmapFactory",
+                        "decodeByteArray",
+                        "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
+                        &[
+                            JValue::Object(&jbytes),
+                            JValue::Int(0),
+                            JValue::Int(byte_len),
+                            JValue::Object(&opts),
+                        ],
+                    );
+                    clear_exc(env);
+                    let out_w = env
+                        .get_field(&opts, "outWidth", "I")
+                        .and_then(|v| v.i())
+                        .unwrap_or(0);
+                    let out_h = env
+                        .get_field(&opts, "outHeight", "I")
+                        .and_then(|v| v.i())
+                        .unwrap_or(0);
+                    clear_exc(env);
+
+                    if out_w > 0 && out_h > 0 {
+                        let (sw, sh) = (out_w as u32, out_h as u32);
+                        if sw > limit || sh > limit {
+                            let (dw, dh) = crate::ui::image_decode::compute_thumbnail_dimensions(
+                                sw, sh, limit,
+                            );
+                            target_dims = Some((dw, dh));
+                            while (sw / ((in_sample_size * 2) as u32)) >= dw
+                                && (sh / ((in_sample_size * 2) as u32)) >= dh
+                            {
+                                in_sample_size *= 2;
+                            }
+                        }
+                    }
+                }
+
+                // Saat tidak ada penskalaan `createScaledBitmap`, nonaktifkan premultiplied agar
+                // piksel PNG transparan (mis. logo platform) langsung lurus RGBA tanpa konversi.
+                let will_scale = target_dims.is_some();
+                let _ = env.set_field(&opts, "inJustDecodeBounds", "Z", JValue::Bool(0));
+                let _ = env.set_field(&opts, "inSampleSize", "I", JValue::Int(in_sample_size));
+                let _ = env.set_field(
+                    &opts,
+                    "inPremultiplied",
+                    "Z",
+                    JValue::Bool(if will_scale { 1 } else { 0 }),
+                );
+                clear_exc(env);
+
+                let mut bmp = match env
+                    .call_static_method(
+                        "android/graphics/BitmapFactory",
+                        "decodeByteArray",
+                        "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
+                        &[
+                            JValue::Object(&jbytes),
+                            JValue::Int(0),
+                            JValue::Int(byte_len),
+                            JValue::Object(&opts),
+                        ],
+                    )
+                    .and_then(|v| v.l())
+                {
+                    Ok(obj) if !obj.is_null() => obj,
+                    _ => {
+                        clear_exc(env);
+                        return Ok(Err(
+                            "Gagal mendekode gambar melalui BitmapFactory.".to_string()
+                        ));
+                    }
+                };
+
+                let mut info = AndroidBitmapInfo::default();
+                let rc_info = unsafe {
+                    AndroidBitmap_getInfo(
+                        env.get_raw().cast::<c_void>(),
+                        bmp.as_raw().cast::<c_void>(),
+                        &mut info,
+                    )
+                };
+                if rc_info != 0 || info.width == 0 || info.height == 0 {
+                    recycle_bitmap(env, &bmp);
+                    return Ok(Err("Gagal membaca dimensi Bitmap Android.".to_string()));
+                }
+
+                if let Some((dw, dh)) = target_dims {
+                    if info.width != dw || info.height != dh {
+                        match env
+                            .call_static_method(
+                                "android/graphics/Bitmap",
+                                "createScaledBitmap",
+                                "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;",
+                                &[
+                                    JValue::Object(&bmp),
+                                    JValue::Int(dw as i32),
+                                    JValue::Int(dh as i32),
+                                    JValue::Bool(1),
+                                ],
+                            )
+                            .and_then(|v| v.l())
+                        {
+                            Ok(scaled) if !scaled.is_null() => {
+                                let same = env.is_same_object(&scaled, &bmp).unwrap_or(false);
+                                if !same {
+                                    recycle_bitmap(env, &bmp);
+                                    bmp = scaled;
+                                }
+                                let _ = unsafe {
+                                    AndroidBitmap_getInfo(
+                                        env.get_raw().cast::<c_void>(),
+                                        bmp.as_raw().cast::<c_void>(),
+                                        &mut info,
+                                    )
+                                };
+                            }
+                            _ => {
+                                clear_exc(env);
+                            }
+                        }
+                    }
+                }
+
+                // Pastikan format memori tepat RGBA_8888 (bukan RGB_565 atau RGBA_F16).
+                if info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 {
+                    match env
+                        .call_method(
+                            &bmp,
+                            "copy",
+                            "(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;",
+                            &[JValue::Object(&argb8888), JValue::Bool(0)],
+                        )
+                        .and_then(|v| v.l())
+                    {
+                        Ok(converted) if !converted.is_null() => {
+                            recycle_bitmap(env, &bmp);
+                            bmp = converted;
+                            let rc2 = unsafe {
+                                AndroidBitmap_getInfo(
+                                    env.get_raw().cast::<c_void>(),
+                                    bmp.as_raw().cast::<c_void>(),
+                                    &mut info,
+                                )
+                            };
+                            if rc2 != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 {
+                                recycle_bitmap(env, &bmp);
+                                return Ok(Err(
+                                    "Konversi format Bitmap ke RGBA_8888 gagal.".to_string()
+                                ));
+                            }
+                        }
+                        _ => {
+                            clear_exc(env);
+                            recycle_bitmap(env, &bmp);
+                            return Ok(Err(
+                                "Format piksel Bitmap Android tidak didukung.".to_string()
+                            ));
+                        }
+                    }
+                }
+
+                let mut pixels_ptr: *mut c_void = std::ptr::null_mut();
+                let rc_lock = unsafe {
+                    AndroidBitmap_lockPixels(
+                        env.get_raw().cast::<c_void>(),
+                        bmp.as_raw().cast::<c_void>(),
+                        &mut pixels_ptr,
+                    )
+                };
+                if rc_lock != 0 || pixels_ptr.is_null() {
+                    recycle_bitmap(env, &bmp);
+                    return Ok(Err("Gagal mengunci piksel Bitmap Android.".to_string()));
+                }
+
+                let w = info.width as usize;
+                let h = info.height as usize;
+                let row_bytes = w * 4;
+                let stride = info.stride as usize;
+                let mut rgba = vec![0u8; row_bytes * h];
+                unsafe {
+                    let src_base = pixels_ptr.cast::<u8>();
+                    if stride == row_bytes {
+                        std::ptr::copy_nonoverlapping(src_base, rgba.as_mut_ptr(), row_bytes * h);
+                    } else {
+                        for y in 0..h {
+                            std::ptr::copy_nonoverlapping(
+                                src_base.add(y * stride),
+                                rgba.as_mut_ptr().add(y * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                    }
+                    let _ = AndroidBitmap_unlockPixels(
+                        env.get_raw().cast::<c_void>(),
+                        bmp.as_raw().cast::<c_void>(),
+                    );
+                }
+                recycle_bitmap(env, &bmp);
+
+                // Jika `inPremultiplied` aktif karena penskalaan, kembalikan piksel semi-transparan
+                // ke RGBA lurus; piksel buram (a == 255, 100% foto JPEG) dilewati tanpa aritmetika.
+                if will_scale {
+                    for px in rgba.chunks_exact_mut(4) {
+                        let a = px[3];
+                        if a != 0 && a != 255 {
+                            let a32 = a as u32;
+                            px[0] = ((px[0] as u32 * 255 + (a32 >> 1)) / a32).min(255) as u8;
+                            px[1] = ((px[1] as u32 * 255 + (a32 >> 1)) / a32).min(255) as u8;
+                            px[2] = ((px[2] as u32 * 255 + (a32 >> 1)) / a32).min(255) as u8;
+                        }
+                    }
+                }
+
+                Ok(Ok((info.width, info.height, rgba)))
+            },
+        );
+
+        match outer {
+            Ok(res) => res,
+            Err(e) => Err(format!("Kesalahan frame lokal JNI dekode gambar: {e}")),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Transport TLS Native Android (`javax.net.ssl.SSLSocketFactory` / Conscrypt)
+    // Memakai BoringSSL berakselerasi ARMv8 + sertifikat sistem Android tanpa
+    // menanamkan crate `rustls`, `ring`, `webpki`, dan `webpki-roots` (~700 KB).
+    // -----------------------------------------------------------------------
+
+    use std::fmt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, ShutdownHandle,
+        Transport,
+    };
+
+    const ANDROID_SSL_IO_BUF_BYTES: usize = 64 * 1024;
+
+    static ANDROID_SSL_FACTORY: OnceLock<GlobalRef> = OnceLock::new();
+
+    fn get_ssl_socket_factory(env: &mut JNIEnv<'_>) -> Result<&'static GlobalRef, ureq::Error> {
+        if let Some(factory) = ANDROID_SSL_FACTORY.get() {
+            return Ok(factory);
+        }
+        let local = env
+            .call_static_method(
+                "javax/net/ssl/SSLSocketFactory",
+                "getDefault",
+                "()Ljavax/net/SocketFactory;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|_| {
+                clear_exc(env);
+                ureq::Error::Io(io::Error::other(
+                    "Gagal memperoleh SSLSocketFactory bawaan Android",
+                ))
+            })?;
+        if local.is_null() {
+            return Err(ureq::Error::Io(io::Error::other(
+                "SSLSocketFactory bawaan Android bernilai null",
+            )));
+        }
+        let global = env.new_global_ref(&local).map_err(|_| {
+            clear_exc(env);
+            ureq::Error::Io(io::Error::other(
+                "Gagal menyimpan GlobalRef SSLSocketFactory",
+            ))
+        })?;
+        let _ = ANDROID_SSL_FACTORY.set(global);
+        ANDROID_SSL_FACTORY
+            .get()
+            .ok_or_else(|| ureq::Error::Io(io::Error::other("Cache SSLSocketFactory kosong")))
+    }
+
+    fn timeout_to_ms(timeout: NextTimeout) -> Result<i32, ureq::Error> {
+        match timeout.after {
+            ureq::unversioned::transport::time::Duration::NotHappening => Ok(0),
+            ureq::unversioned::transport::time::Duration::Exact(d) => {
+                if d.is_zero() {
+                    Err(ureq::Error::Timeout(timeout.reason))
+                } else {
+                    Ok(d.as_millis().clamp(1, i32::MAX as u128) as i32)
+                }
+            }
+        }
+    }
+
+    fn take_jni_io_error(
+        env: &mut JNIEnv<'_>,
+        timeout: NextTimeout,
+        fallback: &str,
+    ) -> ureq::Error {
+        if env.exception_check().unwrap_or(false) {
+            if let Ok(exc) = env.exception_occurred() {
+                let _ = env.exception_clear();
+                if env
+                    .is_instance_of(&exc, "java/net/SocketTimeoutException")
+                    .unwrap_or(false)
+                {
+                    return ureq::Error::Timeout(timeout.reason);
+                }
+            } else {
+                let _ = env.exception_clear();
+            }
+        }
+        ureq::Error::Io(io::Error::new(io::ErrorKind::ConnectionReset, fallback))
+    }
+
+    struct AndroidSslInner {
+        socket: GlobalRef,
+        input: GlobalRef,
+        output: GlobalRef,
+        closed: AtomicBool,
+    }
+
+    impl AndroidSslInner {
+        fn close_now(&self) {
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.socket.as_obj(), "close", "()V", &[]);
+            clear_exc(&mut env);
+        }
+    }
+
+    impl ShutdownHandle for AndroidSslInner {
+        fn shutdown(&self) {
+            self.close_now();
+        }
+    }
+
+    impl Drop for AndroidSslInner {
+        fn drop(&mut self) {
+            self.close_now();
+        }
+    }
+
+    /// Konektor TLS `ureq` khusus Android yang memakai `SSLSocketFactory` bawaan OS (Conscrypt).
+    #[derive(Debug, Default)]
+    pub struct AndroidConscryptConnector;
+
+    pub struct AndroidConscryptTransport {
+        inner: Arc<AndroidSslInner>,
+        io_buf: GlobalRef,
+        buffers: LazyBuffers,
+        last_so_timeout_ms: i32,
+    }
+
+    impl fmt::Debug for AndroidConscryptTransport {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("AndroidConscryptTransport").finish()
+        }
+    }
+
+    impl<In: Transport> Connector<In> for AndroidConscryptConnector {
+        type Out = Either<In, AndroidConscryptTransport>;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            chained: Option<In>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            if !details.needs_tls() || chained.is_some() {
+                return Ok(chained.map(Either::A));
+            }
+
+            let Some(authority) = details.uri.authority() else {
+                return Err(ureq::Error::BadUri("URI HTTPS tanpa authority".into()));
+            };
+            let host = authority
+                .host()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let port = authority.port_u16().unwrap_or(443) as i32;
+
+            let connect_ms = match timeout_to_ms(details.timeout)? {
+                0 => 15_000,
+                ms => ms.min(60_000),
+            };
+
+            let rt = ANDROID_RUNTIME.get().ok_or_else(|| {
+                ureq::Error::Io(io::Error::other("Runtime Android belum diinisialisasi"))
+            })?;
+            let mut env = rt.vm.attach_current_thread().map_err(|_| {
+                ureq::Error::Io(io::Error::other("Gagal attach JNI untuk koneksi TLS"))
+            })?;
+
+            let connect_res =
+                env.with_local_frame(
+                    24,
+                    |env| -> jni::errors::Result<
+                        Result<(Arc<AndroidSslInner>, GlobalRef), ureq::Error>,
+                    > {
+                        let factory = match get_ssl_socket_factory(env) {
+                            Ok(f) => f,
+                            Err(e) => return Ok(Err(e)),
+                        };
+
+                        // Buka soket TCP mentah ke alamat IP hasil resolusi agar tidak menduplikasi DNS
+                        // sekaligus menghormati batas waktu koneksi per alamat.
+                        let mut connected_raw: Option<JObject<'_>> = None;
+                        let mut last_err: Option<ureq::Error> = None;
+                        let addr_count = details.addrs.len();
+                        let per_addr_ms = if addr_count > 1 {
+                            (connect_ms / 2).max(1500)
+                        } else {
+                            connect_ms
+                        };
+
+                        if addr_count > 0 {
+                            for addr in details.addrs.iter() {
+                                let Ok(raw) = env.new_object("java/net/Socket", "()V", &[]) else {
+                                    clear_exc(env);
+                                    continue;
+                                };
+                                let _ = env.call_method(
+                                    &raw,
+                                    "setTcpNoDelay",
+                                    "(Z)V",
+                                    &[JValue::Bool(1)],
+                                );
+                                clear_exc(env);
+                                let _ = env.call_method(
+                                    &raw,
+                                    "setReceiveBufferSize",
+                                    "(I)V",
+                                    &[JValue::Int(256 * 1024)],
+                                );
+                                clear_exc(env);
+
+                                let ip_str = addr.ip().to_string();
+                                let Ok(jip) = env.new_string(&ip_str) else {
+                                    clear_exc(env);
+                                    let _ = env.call_method(&raw, "close", "()V", &[]);
+                                    clear_exc(env);
+                                    continue;
+                                };
+                                let Ok(inet) = env
+                                    .call_static_method(
+                                        "java/net/InetAddress",
+                                        "getByName",
+                                        "(Ljava/lang/String;)Ljava/net/InetAddress;",
+                                        &[JValue::Object(&jip)],
+                                    )
+                                    .and_then(|v| v.l())
+                                else {
+                                    clear_exc(env);
+                                    let _ = env.call_method(&raw, "close", "()V", &[]);
+                                    clear_exc(env);
+                                    continue;
+                                };
+                                let Ok(sock_addr) = env.new_object(
+                                    "java/net/InetSocketAddress",
+                                    "(Ljava/net/InetAddress;I)V",
+                                    &[JValue::Object(&inet), JValue::Int(addr.port() as i32)],
+                                ) else {
+                                    clear_exc(env);
+                                    let _ = env.call_method(&raw, "close", "()V", &[]);
+                                    clear_exc(env);
+                                    continue;
+                                };
+
+                                if env
+                                    .call_method(
+                                        &raw,
+                                        "connect",
+                                        "(Ljava/net/SocketAddress;I)V",
+                                        &[JValue::Object(&sock_addr), JValue::Int(per_addr_ms)],
+                                    )
+                                    .is_ok()
+                                {
+                                    connected_raw = Some(raw);
+                                    break;
+                                }
+                                last_err = Some(take_jni_io_error(
+                                    env,
+                                    details.timeout,
+                                    "Gagal menghubungkan soket TCP Android",
+                                ));
+                                let _ = env.call_method(&raw, "close", "()V", &[]);
+                                clear_exc(env);
+                            }
+                        } else if let Ok(raw) = env.new_object("java/net/Socket", "()V", &[]) {
+                            let _ =
+                                env.call_method(&raw, "setTcpNoDelay", "(Z)V", &[JValue::Bool(1)]);
+                            clear_exc(env);
+                            if let Ok(jhost_direct) = env.new_string(host) {
+                                if let Ok(sock_addr) = env.new_object(
+                                    "java/net/InetSocketAddress",
+                                    "(Ljava/lang/String;I)V",
+                                    &[JValue::Object(&jhost_direct), JValue::Int(port)],
+                                ) {
+                                    if env
+                                        .call_method(
+                                            &raw,
+                                            "connect",
+                                            "(Ljava/net/SocketAddress;I)V",
+                                            &[JValue::Object(&sock_addr), JValue::Int(connect_ms)],
+                                        )
+                                        .is_ok()
+                                    {
+                                        connected_raw = Some(raw);
+                                    } else {
+                                        last_err = Some(take_jni_io_error(
+                                            env,
+                                            details.timeout,
+                                            "Gagal menghubungkan soket TCP Android",
+                                        ));
+                                        let _ = env.call_method(&raw, "close", "()V", &[]);
+                                        clear_exc(env);
+                                    }
+                                }
+                            }
+                        }
+
+                        let Some(raw) = connected_raw else {
+                            return Ok(Err(last_err.unwrap_or(ureq::Error::ConnectionFailed)));
+                        };
+
+                        let Ok(jhost) = env.new_string(host) else {
+                            clear_exc(env);
+                            let _ = env.call_method(&raw, "close", "()V", &[]);
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+
+                        let ssl = match env
+                            .call_method(
+                                factory.as_obj(),
+                                "createSocket",
+                                "(Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;",
+                                &[
+                                    JValue::Object(&raw),
+                                    JValue::Object(&jhost),
+                                    JValue::Int(port),
+                                    JValue::Bool(1), // autoClose underlying raw socket
+                                ],
+                            )
+                            .and_then(|v| v.l())
+                        {
+                            Ok(s) if !s.is_null() => s,
+                            _ => {
+                                let err = take_jni_io_error(
+                                    env,
+                                    details.timeout,
+                                    "Gagal membungkus soket dengan SSLSocketFactory Android",
+                                );
+                                let _ = env.call_method(&raw, "close", "()V", &[]);
+                                clear_exc(env);
+                                return Ok(Err(err));
+                            }
+                        };
+
+                        // Aktifkan verifikasi hostname HTTPS penuh (RFC 2818 / SNI) lewat Conscrypt.
+                        if let Ok(params) = env
+                            .call_method(
+                                &ssl,
+                                "getSSLParameters",
+                                "()Ljavax/net/ssl/SSLParameters;",
+                                &[],
+                            )
+                            .and_then(|v| v.l())
+                        {
+                            if !params.is_null() {
+                                if let Ok(jhttps) = env.new_string("HTTPS") {
+                                    let _ = env.call_method(
+                                        &params,
+                                        "setEndpointIdentificationAlgorithm",
+                                        "(Ljava/lang/String;)V",
+                                        &[JValue::Object(&jhttps)],
+                                    );
+                                    clear_exc(env);
+                                    let _ = env.call_method(
+                                        &ssl,
+                                        "setSSLParameters",
+                                        "(Ljavax/net/ssl/SSLParameters;)V",
+                                        &[JValue::Object(&params)],
+                                    );
+                                    clear_exc(env);
+                                }
+                            }
+                        } else {
+                            clear_exc(env);
+                        }
+
+                        let _ = env.call_method(
+                            &ssl,
+                            "setSoTimeout",
+                            "(I)V",
+                            &[JValue::Int(connect_ms)],
+                        );
+                        clear_exc(env);
+
+                        if env.call_method(&ssl, "startHandshake", "()V", &[]).is_err() {
+                            let err = take_jni_io_error(
+                                env,
+                                details.timeout,
+                                "Handshake TLS Android gagal",
+                            );
+                            let _ = env.call_method(&ssl, "close", "()V", &[]);
+                            clear_exc(env);
+                            return Ok(Err(err));
+                        }
+
+                        let Ok(input) = env
+                            .call_method(&ssl, "getInputStream", "()Ljava/io/InputStream;", &[])
+                            .and_then(|v| v.l())
+                        else {
+                            clear_exc(env);
+                            let _ = env.call_method(&ssl, "close", "()V", &[]);
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+                        let Ok(output) = env
+                            .call_method(&ssl, "getOutputStream", "()Ljava/io/OutputStream;", &[])
+                            .and_then(|v| v.l())
+                        else {
+                            clear_exc(env);
+                            let _ = env.call_method(&ssl, "close", "()V", &[]);
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+
+                        let Ok(ssl_g) = env.new_global_ref(&ssl) else {
+                            clear_exc(env);
+                            let _ = env.call_method(&ssl, "close", "()V", &[]);
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+                        let Ok(in_g) = env.new_global_ref(&input) else {
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+                        let Ok(out_g) = env.new_global_ref(&output) else {
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+                        let Ok(jbuf) = env.new_byte_array(ANDROID_SSL_IO_BUF_BYTES as i32) else {
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+                        let Ok(buf_g) = env.new_global_ref(&jbuf) else {
+                            clear_exc(env);
+                            return Ok(Err(ureq::Error::ConnectionFailed));
+                        };
+
+                        let inner = Arc::new(AndroidSslInner {
+                            socket: ssl_g,
+                            input: in_g,
+                            output: out_g,
+                            closed: AtomicBool::new(false),
+                        });
+                        Ok(Ok((inner, buf_g)))
+                    },
+                );
+
+            let (inner, io_buf) = match connect_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(ureq::Error::ConnectionFailed),
+            };
+
+            let shutdown_arc: Arc<dyn ShutdownHandle> =
+                Arc::clone(&inner) as Arc<dyn ShutdownHandle>;
+            (details.register_shutdown)(Arc::downgrade(&shutdown_arc))?;
+
+            let buffers = LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            );
+            let transport = AndroidConscryptTransport {
+                inner,
+                io_buf,
+                buffers,
+                last_so_timeout_ms: connect_ms,
+            };
+            Ok(Some(Either::B(transport)))
+        }
+    }
+
+    impl Transport for AndroidConscryptTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(
+            &mut self,
+            amount: usize,
+            timeout: NextTimeout,
+        ) -> Result<(), ureq::Error> {
+            if amount == 0 {
+                return Ok(());
+            }
+            let eff = timeout.for_write();
+            let timeout_ms = timeout_to_ms(eff)?;
+
+            let rt = ANDROID_RUNTIME.get().ok_or_else(|| {
+                ureq::Error::Io(io::Error::other("Runtime Android tidak tersedia"))
+            })?;
+            let mut env = rt.vm.attach_current_thread().map_err(|_| {
+                ureq::Error::Io(io::Error::other("Gagal attach JNI untuk tulis TLS"))
+            })?;
+
+            let data = &self.buffers.output()[..amount];
+            let res =
+                env.with_local_frame(8, |env| -> jni::errors::Result<Result<(), ureq::Error>> {
+                    if timeout_ms != self.last_so_timeout_ms {
+                        let _ = env.call_method(
+                            self.inner.socket.as_obj(),
+                            "setSoTimeout",
+                            "(I)V",
+                            &[JValue::Int(timeout_ms)],
+                        );
+                        clear_exc(env);
+                        self.last_so_timeout_ms = timeout_ms;
+                    }
+
+                    let jarr: &JByteArray<'_> = self.io_buf.as_obj().into();
+                    let mut offset = 0usize;
+                    while offset < data.len() {
+                        let take = (data.len() - offset).min(ANDROID_SSL_IO_BUF_BYTES);
+                        let chunk = &data[offset..offset + take];
+                        let i8_slice = unsafe {
+                            std::slice::from_raw_parts(chunk.as_ptr().cast::<i8>(), chunk.len())
+                        };
+                        if env.set_byte_array_region(jarr, 0, i8_slice).is_err() {
+                            let err =
+                                take_jni_io_error(env, eff, "Gagal menyalin buffer tulis TLS");
+                            self.inner.close_now();
+                            return Ok(Err(err));
+                        }
+                        if env
+                            .call_method(
+                                self.inner.output.as_obj(),
+                                "write",
+                                "([BII)V",
+                                &[
+                                    JValue::Object(self.io_buf.as_obj()),
+                                    JValue::Int(0),
+                                    JValue::Int(take as i32),
+                                ],
+                            )
+                            .is_err()
+                        {
+                            let err =
+                                take_jni_io_error(env, eff, "Gagal menulis ke stream TLS Android");
+                            self.inner.close_now();
+                            return Ok(Err(err));
+                        }
+                        offset += take;
+                    }
+                    if env
+                        .call_method(self.inner.output.as_obj(), "flush", "()V", &[])
+                        .is_err()
+                    {
+                        let err = take_jni_io_error(env, eff, "Gagal flush stream TLS Android");
+                        self.inner.close_now();
+                        return Ok(Err(err));
+                    }
+                    Ok(Ok(()))
+                });
+
+            match res {
+                Ok(inner_res) => inner_res,
+                Err(_) => {
+                    self.inner.close_now();
+                    Err(ureq::Error::Io(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Kesalahan frame JNI saat tulis TLS",
+                    )))
+                }
+            }
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+            let eff = timeout.for_read();
+            let timeout_ms = timeout_to_ms(eff)?;
+
+            let rt = ANDROID_RUNTIME.get().ok_or_else(|| {
+                ureq::Error::Io(io::Error::other("Runtime Android tidak tersedia"))
+            })?;
+            let mut env = rt.vm.attach_current_thread().map_err(|_| {
+                ureq::Error::Io(io::Error::other("Gagal attach JNI untuk baca TLS"))
+            })?;
+
+            let dst = self.buffers.input_append_buf();
+            let want = dst.len().min(ANDROID_SSL_IO_BUF_BYTES);
+            if want == 0 {
+                return Ok(false);
+            }
+
+            let res = env.with_local_frame(
+                8,
+                |env| -> jni::errors::Result<Result<usize, ureq::Error>> {
+                    if timeout_ms != self.last_so_timeout_ms {
+                        let _ = env.call_method(
+                            self.inner.socket.as_obj(),
+                            "setSoTimeout",
+                            "(I)V",
+                            &[JValue::Int(timeout_ms)],
+                        );
+                        clear_exc(env);
+                        self.last_so_timeout_ms = timeout_ms;
+                    }
+
+                    let read_n = match env
+                        .call_method(
+                            self.inner.input.as_obj(),
+                            "read",
+                            "([BII)I",
+                            &[
+                                JValue::Object(self.io_buf.as_obj()),
+                                JValue::Int(0),
+                                JValue::Int(want as i32),
+                            ],
+                        )
+                        .and_then(|v| v.i())
+                    {
+                        Ok(n) => n,
+                        Err(_) => {
+                            let err =
+                                take_jni_io_error(env, eff, "Gagal membaca stream TLS Android");
+                            if !matches!(err, ureq::Error::Timeout(_)) {
+                                self.inner.close_now();
+                            }
+                            return Ok(Err(err));
+                        }
+                    };
+
+                    if read_n <= 0 {
+                        if read_n < 0 {
+                            self.inner.close_now();
+                        }
+                        return Ok(Ok(0));
+                    }
+
+                    let n = read_n as usize;
+                    let jarr: &JByteArray<'_> = self.io_buf.as_obj().into();
+                    let dst_i8 =
+                        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<i8>(), n) };
+                    if env.get_byte_array_region(jarr, 0, dst_i8).is_err() {
+                        let err = take_jni_io_error(env, eff, "Gagal menyalin hasil baca TLS");
+                        self.inner.close_now();
+                        return Ok(Err(err));
+                    }
+                    Ok(Ok(n))
+                },
+            );
+
+            match res {
+                Ok(Ok(n)) => {
+                    self.buffers.input_appended(n);
+                    Ok(n > 0)
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => {
+                    self.inner.close_now();
+                    Err(ureq::Error::Io(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "Kesalahan frame JNI saat baca TLS",
+                    )))
+                }
+            }
+        }
+
+        fn is_open(&mut self) -> bool {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return false;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return false;
+            };
+            let sock = self.inner.socket.as_obj();
+            let is_closed = env
+                .call_method(sock, "isClosed", "()Z", &[])
+                .and_then(|v| v.z())
+                .unwrap_or(true);
+            clear_exc(&mut env);
+            if is_closed {
+                self.inner.closed.store(true, Ordering::Release);
+                return false;
+            }
+            let is_connected = env
+                .call_method(sock, "isConnected", "()Z", &[])
+                .and_then(|v| v.z())
+                .unwrap_or(false);
+            clear_exc(&mut env);
+            let in_shut = env
+                .call_method(sock, "isInputShutdown", "()Z", &[])
+                .and_then(|v| v.z())
+                .unwrap_or(true);
+            clear_exc(&mut env);
+            let out_shut = env
+                .call_method(sock, "isOutputShutdown", "()Z", &[])
+                .and_then(|v| v.z())
+                .unwrap_or(true);
+            clear_exc(&mut env);
+            is_connected && !in_shut && !out_shut
+        }
+
+        fn is_tls(&self) -> bool {
+            true
         }
     }
 }

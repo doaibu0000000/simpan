@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_os = "android"))]
 use tokio::process::Command;
 
 use crate::core::dependencies::{find_binary_in_path, YT_DLP_BINARY};
@@ -416,6 +418,20 @@ pub async fn fetch_playlist_with_binary_and_proxy(
 }
 
 /// Menjalankan `yt-dlp --flat-playlist --dump-single-json` secara async dengan `proxy_url` serta cookies opsional.
+#[cfg(target_os = "android")]
+pub async fn fetch_playlist_with_binary_full_options(
+    _binary: &Path,
+    _playlist_url: &str,
+    _proxy_url: Option<&str>,
+    _cookies_from_browser: Option<&str>,
+    _cookies_file: Option<&str>,
+    _timeout: Duration,
+) -> Result<PlaylistInfo, EngineError> {
+    Err(EngineError::YtDlpNotFound)
+}
+
+/// Menjalankan `yt-dlp --flat-playlist --dump-single-json` secara async dengan `proxy_url` serta cookies opsional.
+#[cfg(not(target_os = "android"))]
 pub async fn fetch_playlist_with_binary_full_options(
     binary: &Path,
     playlist_url: &str,
@@ -455,6 +471,7 @@ pub async fn fetch_playlist_with_binary_full_options(
     parse_playlist_json(&stdout, playlist_url)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn spawn_with_etxtbsy_retry(
     binary: &Path,
     args: &[String],

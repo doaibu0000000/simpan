@@ -387,6 +387,7 @@ impl SimpanApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn spawn_dependency_check(&self) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -398,6 +399,10 @@ impl SimpanApp {
         });
     }
 
+    #[cfg(target_os = "android")]
+    fn spawn_dependency_check(&self) {}
+
+    #[cfg(not(target_os = "android"))]
     fn spawn_auto_install_dependencies(&mut self, missing: Vec<String>) {
         if self.is_auto_installing_deps || missing.is_empty() {
             return;
@@ -432,6 +437,10 @@ impl SimpanApp {
         });
     }
 
+    #[cfg(target_os = "android")]
+    fn spawn_auto_install_dependencies(&mut self, _missing: Vec<String>) {}
+
+    #[cfg(not(target_os = "android"))]
     fn spawn_ytdlp_update(&mut self) {
         if self.is_updating_ytdlp {
             return;
@@ -445,6 +454,9 @@ impl SimpanApp {
             ctx.request_repaint();
         });
     }
+
+    #[cfg(target_os = "android")]
+    fn spawn_ytdlp_update(&mut self) {}
 
     fn get_cached_media(&mut self, normalized_url: &str) -> Option<FetchMediaInfoResponse> {
         if let Some((stored_at, resp)) = self.prefetch_cache.get(normalized_url) {
@@ -2889,6 +2901,7 @@ impl SimpanApp {
             }
         }
 
+        #[cfg(not(target_os = "android"))]
         match show_dependency_guide_modal(
             ctx,
             &palette,
