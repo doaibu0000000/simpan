@@ -879,12 +879,27 @@ pub fn android_smooth_scroll_horizontal<R>(
     out.inner
 }
 
+/// Membaca tinggi inset atas Android terakhir (status bar / cutout) untuk penempatan overlay.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn android_safe_top(ctx: &Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(Id::new("simpan_android_safe_top")))
+        .unwrap_or(28.0)
+}
+
 /// Membaca tinggi inset bawah Android terakhir (navigasi sistem atau keyboard IME)
 /// agar seluruh Bottom Sheet modal selalu terangkat rapi tepat di atas navigasi/Gboard.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn android_safe_bottom(ctx: &Context) -> f32 {
     ctx.data(|d| d.get_temp::<f32>(Id::new("simpan_android_safe_bottom")))
         .unwrap_or(24.0)
+}
+
+/// Membaca posisi Y tepi atas bilah bawah Android terakhir agar pil notifikasi snackbar
+/// melayang tepat di atas chip platform tanpa pernah menindih kartu unduhan atau keyboard.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn android_composer_top_y(ctx: &Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(Id::new("simpan_android_composer_top_y")))
+        .unwrap_or_else(|| ctx.content_rect().bottom() - 150.0)
 }
 
 /// Merender seluruh layar utama Android: latar doodle penuh, stage tengah (orbit berputar
@@ -897,7 +912,10 @@ pub fn show_android_stage(
 ) -> AndroidStageOutput {
     let colors = AndroidColors::for_mode(props.theme_mode);
     let [safe_top, safe_bottom, safe_left, safe_right] = props.safe_insets;
-    ctx.data_mut(|d| d.insert_temp(Id::new("simpan_android_safe_bottom"), safe_bottom));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("simpan_android_safe_top"), safe_top);
+        d.insert_temp(Id::new("simpan_android_safe_bottom"), safe_bottom);
+    });
     let screen = ctx.content_rect();
 
     // 1. Lapisan 0: Latar belakang pola doodle tepi-ke-tepi (persis aplikasi `See`)
@@ -929,7 +947,7 @@ pub fn show_android_stage(
 
     let mut toolbar_action = ToolbarAction::None;
     let mut row_action = DownloadRowAction::None;
-    let mut save_bar_action = SaveBarAction::None;
+    let save_bar_action = SaveBarAction::None;
 
     // 2. Panel bawah mengambang: Banner error / status + Chip Platform + Kartu Input Bersih
     //    Menggunakan `add_space(safe_bottom + 14.0)` (f32 tanpa clamp 96 dp!) agar saat keyboard
@@ -977,6 +995,7 @@ pub fn show_android_stage(
         });
 
     let composer_top_y = bottom_panel_resp.response.rect.top();
+    ctx.data_mut(|d| d.insert_temp(Id::new("simpan_android_composer_top_y"), composer_top_y));
 
     // 3. Stage tengah: Orbit 7 kelopak berputar (saat kosong) ATAU Daftar Kartu Unduhan ringkas
     let top_inset_pad = (safe_top + 8.0).round().clamp(12.0, 96.0) as i8;
@@ -1003,15 +1022,12 @@ pub fn show_android_stage(
                     &colors,
                     props.palette,
                     props.tasks,
-                    props.finished_count,
                     &mut visual.selected_platform,
                     props.postprocessors,
                     props.thumbnails,
                     props.proxy_url,
                     props.runtime,
                     &mut row_action,
-                    &mut toolbar_action,
-                    &mut save_bar_action,
                 );
             }
         });
@@ -2082,23 +2098,20 @@ fn show_android_empty_orbit_stage(
     }
 }
 
-/// Stage daftar kartu unduhan Android dengan header ringkas, filter platform aktif,
-/// dan kartu proporsional tanpa melar.
+/// Stage daftar kartu unduhan Android yang bersih langsung dari atas tanpa kotak header
+/// berulang, dengan filter platform aktif dan gulir kinetik modern.
 #[allow(clippy::too_many_arguments)]
 fn show_android_downloads_stage(
     ui: &mut Ui,
     colors: &AndroidColors,
     palette: &SimpanPalette,
     tasks: &[DownloadTask],
-    finished_count: usize,
     selected_platform: &mut Option<Platform>,
     postprocessors: &HashMap<String, String>,
     thumbnails: &mut ThumbnailCache,
     proxy_url: Option<&str>,
     runtime: &tokio::runtime::Handle,
     row_action: &mut DownloadRowAction,
-    toolbar_action: &mut ToolbarAction,
-    save_bar_action: &mut SaveBarAction,
 ) {
     ui.spacing_mut().item_spacing.y = 10.0;
 
@@ -2107,56 +2120,6 @@ fn show_android_downloads_stage(
         .rev()
         .filter(|t| task_matches_platform_filter(t.request.platform, *selected_platform))
         .collect();
-
-    let header_title = match *selected_platform {
-        None => format!("Unduhan ({})", tasks.len()),
-        Some(p) => format!(
-            "{} ({}/{})",
-            p.display_name(),
-            filtered_tasks.len(),
-            tasks.len()
-        ),
-    };
-
-    // Header ringkas layar penuh tanpa tombol berjejal (aksi Folder, Bersihkan & Pengaturan
-    // kini rapi di bilah geser tepi kanan).
-    let active_count = tasks.len().saturating_sub(finished_count);
-    let status_summary = if active_count > 0 && finished_count > 0 {
-        format!("{active_count} berjalan · {finished_count} selesai")
-    } else if active_count > 0 {
-        format!("{active_count} berjalan")
-    } else if finished_count > 0 {
-        format!("{finished_count} selesai")
-    } else {
-        String::new()
-    };
-
-    let _ = (toolbar_action, save_bar_action);
-    Frame::NONE
-        .fill(colors.card_bg)
-        .stroke(Stroke::new(1.0_f32, colors.card_border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 28.0).max(160.0));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(header_title)
-                        .size(15.0)
-                        .strong()
-                        .color(colors.text_primary),
-                );
-                if !status_summary.is_empty() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(status_summary)
-                                .size(12.5)
-                                .color(colors.text_secondary),
-                        );
-                    });
-                }
-            });
-        });
 
     if filtered_tasks.is_empty() {
         if let Some(p) = *selected_platform {

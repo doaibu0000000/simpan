@@ -1635,13 +1635,16 @@ impl SimpanApp {
                         self.last_notified_status
                             .insert(ev.task_id.clone(), ev.status);
                         if ev.status == DownloadStatus::Completed {
-                            let file_name = ev
-                                .output_path
-                                .as_deref()
-                                .and_then(|p| std::path::Path::new(p).file_name())
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Tersimpan di folder tujuan")
-                                .to_string();
+                            let task_title = self
+                                .tasks
+                                .iter()
+                                .find(|t| t.id == ev.task_id)
+                                .and_then(|t| t.title.as_deref());
+                            let file_name =
+                                crate::ui::components::toast::resolve_completed_toast_label(
+                                    ev.output_path.as_deref(),
+                                    task_title,
+                                );
                             let action = Some((
                                 "Tampilkan di folder".to_string(),
                                 ToastActionKind::RevealPath {
