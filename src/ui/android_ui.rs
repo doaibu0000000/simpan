@@ -1055,21 +1055,24 @@ pub fn show_android_stage(
     ctx.data_mut(|d| d.insert_temp(Id::new("simpan_android_composer_top_y"), composer_top_y));
 
     // 3. Stage tengah: Orbit 7 kelopak berputar (saat kosong) ATAU Daftar Kartu Unduhan ringkas
+    //    Di desktop saat daftar terisi, area gulir penuh sampai tepi atas (top = 0) agar kartu
+    //    tidak pernah terpotong mendadak di tengah layar saat digulir ke atas.
     let top_inset_pad = if is_desktop {
         if props.tasks.is_empty() {
             16
         } else {
-            62
+            0
         }
     } else {
         (safe_top + 8.0).round().clamp(12.0, 96.0) as i8
     };
+    let bottom_inset_pad = if is_desktop { 0 } else { 4 };
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin {
             left: pad_l,
             right: pad_r,
             top: top_inset_pad,
-            bottom: 4,
+            bottom: bottom_inset_pad,
         }))
         .show(ctx, |ui| {
             if props.tasks.is_empty() {
@@ -1085,6 +1088,22 @@ pub fn show_android_stage(
                 let full_w = ui.available_width().max(200.0);
                 let col_w = full_w.min(desktop_col_cap);
                 let side_pad = ((full_w - col_w) * 0.5).max(0.0);
+                let right_margin_total = side_pad + f32::from(pad_r);
+                let left_margin_total = side_pad + f32::from(pad_l);
+                let right_capsule_w = if props.finished_count > 0 {
+                    290.0
+                } else {
+                    152.0
+                };
+                let left_pill_overlaps = (props.auto_install_label.is_some()
+                    || props.clipboard_suggestion.is_some())
+                    && left_margin_total < 320.0;
+                let top_content_pad = if right_margin_total < right_capsule_w || left_pill_overlaps
+                {
+                    68.0
+                } else {
+                    16.0
+                };
                 let avail_h = ui.available_height();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1107,6 +1126,7 @@ pub fn show_android_stage(
                                 props.proxy_url,
                                 props.download_dir,
                                 props.runtime,
+                                top_content_pad,
                                 &mut row_action,
                             );
                         },
@@ -1124,6 +1144,7 @@ pub fn show_android_stage(
                     props.proxy_url,
                     props.download_dir,
                     props.runtime,
+                    0.0,
                     &mut row_action,
                 );
             }
@@ -1178,6 +1199,15 @@ fn show_desktop_top_controls(
     toolbar_action: &mut ToolbarAction,
     clipboard_action: &mut DesktopClipboardBannerAction,
 ) {
+    let capsule_bg = Color32::from_rgb(0x14, 0x18, 0x20);
+    let capsule_rim = Color32::from_rgb(0x3D, 0x46, 0x57);
+    let capsule_shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(155),
+    };
+
     Area::new(Id::new("simpan_desktop_top_right_capsule"))
         .order(Order::Middle)
         .anchor(egui::Align2::RIGHT_TOP, vec2(-16.0, 14.0))
@@ -1193,56 +1223,63 @@ fn show_desktop_top_controls(
                         colors.text_primary,
                     );
                     let pill_w = 12.0 + 15.0 + 6.0 + galley.size().x + 12.0;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, 38.0), Sense::click());
-                    if ui.is_rect_visible(rect) {
-                        let fill = if resp.is_pointer_button_down_on() {
-                            colors.circle_pressed
-                        } else if resp.hovered() {
-                            Color32::from_rgb(0x25, 0x2A, 0x35)
-                        } else {
-                            colors.card_bg
-                        };
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(19),
-                            fill,
-                            Stroke::new(1.0_f32, colors.chip_border),
-                            StrokeKind::Inside,
-                        );
-                        let icon_r = Rect::from_center_size(
-                            pos2(rect.left() + 12.0 + 7.5, rect.center().y),
-                            vec2(15.0, 15.0),
-                        );
-                        paint_icon(ui.painter(), icon_r, IconKind::Trash, colors.text_secondary);
-                        ui.painter().galley(
-                            pos2(
-                                icon_r.right() + 6.0,
-                                rect.center().y - galley.size().y * 0.5,
-                            ),
-                            galley,
-                            colors.text_primary,
-                        );
-                    }
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Bersihkan daftar unduhan yang sudah selesai")
-                        .clicked()
-                    {
-                        *toolbar_action = ToolbarAction::ClearFinished;
-                    }
+                    Frame::NONE
+                        .fill(capsule_bg)
+                        .stroke(Stroke::new(1.0_f32, capsule_rim))
+                        .corner_radius(CornerRadius::same(19))
+                        .shadow(capsule_shadow)
+                        .show(ui, |ui| {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(pill_w, 38.0), Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                if resp.is_pointer_button_down_on() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(19),
+                                        colors.circle_pressed,
+                                    );
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(19),
+                                        Color32::from_rgb(0x23, 0x29, 0x36),
+                                    );
+                                }
+                                let icon_r = Rect::from_center_size(
+                                    pos2(rect.left() + 12.0 + 7.5, rect.center().y),
+                                    vec2(15.0, 15.0),
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    icon_r,
+                                    IconKind::Trash,
+                                    colors.text_secondary,
+                                );
+                                ui.painter().galley(
+                                    pos2(
+                                        icon_r.right() + 6.0,
+                                        rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    colors.text_primary,
+                                );
+                            }
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Bersihkan daftar unduhan yang sudah selesai")
+                                .clicked()
+                            {
+                                *toolbar_action = ToolbarAction::ClearFinished;
+                            }
+                        });
                 }
 
                 Frame::NONE
-                    .fill(colors.card_bg)
-                    .stroke(Stroke::new(1.0_f32, colors.chip_border))
+                    .fill(capsule_bg)
+                    .stroke(Stroke::new(1.0_f32, capsule_rim))
                     .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::symmetric(5, 3))
-                    .shadow(egui::Shadow {
-                        offset: [0, 4],
-                        blur: 14,
-                        spread: 0,
-                        color: Color32::from_black_alpha(95),
-                    })
+                    .shadow(capsule_shadow)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -2496,6 +2533,7 @@ fn show_android_downloads_stage(
     proxy_url: Option<&str>,
     download_dir: &str,
     runtime: &tokio::runtime::Handle,
+    top_content_pad: f32,
     row_action: &mut DownloadRowAction,
 ) {
     ui.spacing_mut().item_spacing.y = 10.0;
@@ -2507,6 +2545,9 @@ fn show_android_downloads_stage(
         .collect();
 
     if filtered_tasks.is_empty() {
+        if top_content_pad > 0.0 {
+            ui.add_space(top_content_pad);
+        }
         if let Some(p) = *selected_platform {
             Frame::NONE
                 .fill(colors.card_bg)
@@ -2553,6 +2594,9 @@ fn show_android_downloads_stage(
         None,
         |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
+            if top_content_pad > 0.0 {
+                ui.add_space(top_content_pad);
+            }
             for task in filtered_tasks {
                 let act = show_android_download_card(
                     ui,
