@@ -20,14 +20,20 @@ use crate::core::engine::metadata::{
     is_allowed_meta_cdn_video_url, parse_public_threads_html, RawYtDlpFormat, RawYtDlpMetadata,
 };
 use crate::core::http::{build_http_agent, build_platform_tls_config};
-use crate::core::models::{MediaKind, Platform};
+#[cfg(not(target_os = "android"))]
+use crate::core::models::MediaKind;
+use crate::core::models::Platform;
 use crate::core::platform::instagram::parse_instagram_url;
 use crate::core::platform::pinterest::parse_pinterest_url;
 use crate::core::platform::ParsedPlatformUrl;
 use crate::core::storage::settings::validate_proxy_url;
 
-/// Batas waktu cepat untuk jalur ekstraksi sosial murni Rust agar segera fallback ke `yt-dlp`
-/// apabila koneksi melambat.
+/// Batas waktu cepat untuk jalur ekstraksi sosial murni Rust:
+/// - Desktop: 6 detik agar segera fallback ke `yt-dlp` lokal bila koneksi melambat.
+/// - Android: 12 detik karena tidak memakai `yt-dlp` dan redirect seluler butuh napas lebih lega.
+#[cfg(target_os = "android")]
+pub const FAST_SOCIAL_METADATA_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(not(target_os = "android"))]
 pub const FAST_SOCIAL_METADATA_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// User-Agent browser desktop standar untuk endpoint web publik.
@@ -75,6 +81,7 @@ struct XGuestSession {
 
 static CACHED_IG_SESSION: OnceLock<RwLock<Option<IgAnonSession>>> = OnceLock::new();
 static CACHED_X_GUEST: OnceLock<RwLock<Option<XGuestSession>>> = OnceLock::new();
+static LAST_TIKWM_CALL: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn shared_social_agent() -> ureq::Agent {
     let mut guard = SHARED_SOCIAL_AGENT
@@ -190,7 +197,7 @@ fn fetch_social_metadata_fast_blocking(
     let agent = &agent;
 
     match parsed.platform {
-        Platform::TikTok => fetch_tiktok_fast_blocking(agent, parsed),
+        Platform::TikTok => fetch_tiktok_fast_blocking(agent, parsed, proxy_url),
         Platform::Instagram => {
             fetch_instagram_fast_blocking(agent, parsed, proxy_url, use_global_cache)
         }
@@ -381,18 +388,39 @@ fn extract_json_u64_field(haystack: &str, key: &str) -> Option<u64> {
 }
 
 // ============================================================================
-// 1. TIKTOK FAST EXTRACTOR (__UNIVERSAL_DATA_FOR_REHYDRATION__)
+// 1. TIKTOK RESILIENT 3-TIER EXTRACTOR (HTML Rehydration -> TikWM HD API -> Embed v2)
 // ============================================================================
 
 fn fetch_tiktok_fast_blocking(
     agent: &ureq::Agent,
     parsed: &ParsedPlatformUrl,
+    proxy_url: Option<&str>,
 ) -> Option<RawYtDlpMetadata> {
-    // Biarkan slideshow foto (`/photo/`) ditangani `yt-dlp`
+    // Di desktop, biarkan slideshow foto (`/photo/`) tetap memakai `yt-dlp` lokal.
+    #[cfg(not(target_os = "android"))]
     if parsed.kind_hint == MediaKind::Carousel {
         return None;
     }
 
+    // Lapis 1: HTML publik langsung (`__UNIVERSAL_DATA_FOR_REHYDRATION__`: video-detail & reflow)
+    if let Some(meta) = fetch_tiktok_html_tier1(agent, parsed) {
+        return Some(meta);
+    }
+
+    // Lapis 2: TikWM Public JSON API (tahan anti-bot/captcha TikTok, mendukung HD no-watermark,
+    // short-link `vt.tiktok.com`/`vm.tiktok.com`, dan audio slideshow `/photo/` tanpa cookie!)
+    if let Some(meta) = fetch_tiktok_tikwm_tier2(agent, parsed) {
+        return Some(meta);
+    }
+
+    // Lapis 3: Halaman publik `/embed/v2/{video_id}` sebagai jaring pengaman terakhir
+    fetch_tiktok_embed_tier3(agent, parsed, proxy_url)
+}
+
+fn fetch_tiktok_html_tier1(
+    agent: &ureq::Agent,
+    parsed: &ParsedPlatformUrl,
+) -> Option<RawYtDlpMetadata> {
     let resp = agent
         .get(&parsed.normalized_url)
         .header("User-Agent", BROWSER_USER_AGENT)
@@ -411,6 +439,13 @@ fn fetch_tiktok_fast_blocking(
     let cookie_header = collect_set_cookie_header(&resp);
     let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
 
+    // Tanpa cookie sesi TikTok (`tt_chain_token` / `ttwid`), URL `playAddr` dari HTML sering
+    // mengembalikan HTTP 403 saat diunduh di Android; serahkan ke Lapis 2 (TikWM bebas cookie).
+    #[cfg(target_os = "android")]
+    if cookie_header.is_empty() {
+        return None;
+    }
+
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
     headers.insert("Referer".to_string(), "https://www.tiktok.com/".to_string());
@@ -419,6 +454,515 @@ fn fetch_tiktok_fast_blocking(
     }
 
     parse_tiktok_html(&html, &parsed.normalized_url, headers)
+}
+
+/// Menjaga jarak minimal 1,05 detik antar permintaan ke endpoint publik TikWM agar prefetch
+/// latar belakang dan klik pengguna tidak pernah menabrak batas 1 req/detik.
+fn pace_tikwm_request() {
+    let min_gap = Duration::from_millis(1050);
+    let wait = {
+        let mut guard = LAST_TIKWM_CALL.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let delay = guard
+            .and_then(|last| min_gap.checked_sub(now.saturating_duration_since(last)))
+            .unwrap_or(Duration::ZERO);
+        *guard = Some(now + delay);
+        delay
+    };
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
+fn fetch_tiktok_tikwm_tier2(
+    agent: &ureq::Agent,
+    parsed: &ParsedPlatformUrl,
+) -> Option<RawYtDlpMetadata> {
+    let target_url = if !parsed.original_url.trim().is_empty() {
+        parsed.original_url.trim()
+    } else {
+        parsed.normalized_url.as_str()
+    };
+    let endpoint = format!(
+        "https://www.tikwm.com/api/?url={}&hd=1",
+        percent_encode_component(target_url)
+    );
+
+    for attempt in 0..2 {
+        pace_tikwm_request();
+        let Ok(resp) = agent
+            .get(&endpoint)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Accept", "application/json, text/plain, */*")
+            .call()
+        else {
+            continue;
+        };
+
+        if resp.status().as_u16() != 200 {
+            continue;
+        }
+        let Some(body) = read_body_limited(resp, 1024 * 1024) else {
+            continue;
+        };
+
+        if let Some(meta) = parse_tikwm_api_json(&body, &parsed.normalized_url) {
+            return Some(meta);
+        }
+
+        // Bila terkena rate-limit sementara 1 req/detik dari IP bersama, tunggu 1,1 detik & coba sekali lagi
+        if attempt == 0 && body.to_ascii_lowercase().contains("limit") {
+            std::thread::sleep(Duration::from_millis(1100));
+            continue;
+        }
+        break;
+    }
+
+    None
+}
+
+fn resolve_tikwm_media_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with('/') {
+        Some(format!("https://www.tikwm.com{trimmed}"))
+    } else {
+        None
+    }
+}
+
+/// Mem-parsing respons JSON publik TikWM (`https://www.tikwm.com/api/?url=...&hd=1`) menjadi
+/// `RawYtDlpMetadata` lengkap berisi video HD/SD tanpa watermark, ukuran berkas aktual,
+/// thumbnail, durasi, serta trek audio MP3 (termasuk untuk postingan slideshow foto).
+pub fn parse_tikwm_api_json(raw_json: &str, normalized_url: &str) -> Option<RawYtDlpMetadata> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    if root.get("code").and_then(Value::as_i64) != Some(0) {
+        return None;
+    }
+    let data = root.get("data")?;
+    if !data.is_object() {
+        return None;
+    }
+
+    let id = data
+        .get("id")
+        .and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tiktok".to_string());
+
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let author_unique = data
+        .get("author")
+        .and_then(|a| a.get("unique_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let author_nick = data
+        .get("author")
+        .and_then(|a| a.get("nickname"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let duration = data
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0);
+
+    let thumbnail = data
+        .get("origin_cover")
+        .or_else(|| data.get("cover"))
+        .or_else(|| data.get("ai_dynamic_cover"))
+        .and_then(Value::as_str)
+        .and_then(resolve_tikwm_media_url);
+
+    let hd_size = data
+        .get("hd_size")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0);
+    let sd_size = data.get("size").and_then(Value::as_u64).filter(|&b| b > 0);
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+
+    let mut formats = Vec::new();
+    let slide_images: Vec<String> = data
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(resolve_tikwm_media_url)
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_photo_slideshow = !slide_images.is_empty();
+
+    let hd_url = data
+        .get("hdplay")
+        .and_then(Value::as_str)
+        .and_then(resolve_tikwm_media_url);
+    let sd_url = data
+        .get("play")
+        .and_then(Value::as_str)
+        .and_then(resolve_tikwm_media_url);
+    let wm_url = data
+        .get("wmplay")
+        .and_then(Value::as_str)
+        .and_then(resolve_tikwm_media_url);
+
+    let url_looks_audio = |u: &str| {
+        let low = u.to_ascii_lowercase();
+        low.contains("mime_type=audio_")
+            || low.contains(".mp3")
+            || low.contains(".m4a")
+            || low.contains("ies-music")
+    };
+    let hd_is_audio = is_photo_slideshow || hd_url.as_deref().is_some_and(url_looks_audio);
+    let sd_is_audio = is_photo_slideshow || sd_url.as_deref().is_some_and(url_looks_audio);
+
+    if is_photo_slideshow {
+        let total_slides = slide_images.len();
+        for (idx, img_url) in slide_images.into_iter().enumerate() {
+            let n = idx + 1;
+            let res_label = if total_slides == 1 {
+                "Foto HD".to_string()
+            } else {
+                format!("Foto {n}/{total_slides}")
+            };
+            formats.push(RawYtDlpFormat {
+                format_id: format!("tikwm-photo-{n}"),
+                ext: Some("jpg".to_string()),
+                protocol: Some("https".to_string()),
+                format_note: Some("Foto HD".to_string()),
+                resolution: Some(res_label),
+                vcodec: Some("image".to_string()),
+                acodec: Some("none".to_string()),
+                url: Some(img_url),
+                http_headers: headers.clone(),
+                ..Default::default()
+            });
+        }
+    } else {
+        if !hd_is_audio {
+            if let Some(url) = hd_url.as_ref() {
+                formats.push(RawYtDlpFormat {
+                    format_id: "tikwm-hd".to_string(),
+                    ext: Some("mp4".to_string()),
+                    protocol: Some("https".to_string()),
+                    format_note: Some("HD tanpa watermark".to_string()),
+                    resolution: Some("1080x1920".to_string()),
+                    width: Some(1080),
+                    height: Some(1920),
+                    vcodec: Some("avc1".to_string()),
+                    acodec: Some("mp4a".to_string()),
+                    filesize: hd_size,
+                    url: Some(url.clone()),
+                    http_headers: headers.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        if !sd_is_audio {
+            if let Some(url) = sd_url.as_ref() {
+                if hd_url.as_deref() != Some(url.as_str()) {
+                    let (w, h, res) = if !hd_is_audio && hd_url.is_some() {
+                        (Some(576), Some(1024), Some("576x1024".to_string()))
+                    } else {
+                        (Some(720), Some(1280), Some("720x1280".to_string()))
+                    };
+                    formats.push(RawYtDlpFormat {
+                        format_id: "tikwm-sd".to_string(),
+                        ext: Some("mp4".to_string()),
+                        protocol: Some("https".to_string()),
+                        format_note: Some("Standar tanpa watermark".to_string()),
+                        resolution: res,
+                        width: w,
+                        height: h,
+                        vcodec: Some("avc1".to_string()),
+                        acodec: Some("mp4a".to_string()),
+                        filesize: sd_size,
+                        url: Some(url.clone()),
+                        http_headers: headers.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        if formats.is_empty() {
+            if let Some(url) = wm_url.filter(|u| !url_looks_audio(u)) {
+                formats.push(RawYtDlpFormat {
+                    format_id: "tikwm-wm".to_string(),
+                    ext: Some("mp4".to_string()),
+                    protocol: Some("https".to_string()),
+                    resolution: Some("720x1280".to_string()),
+                    width: Some(720),
+                    height: Some(1280),
+                    vcodec: Some("avc1".to_string()),
+                    acodec: Some("mp4a".to_string()),
+                    url: Some(url),
+                    http_headers: headers.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    // Tambahkan trek suara asli (M4A atau MP3 sesuai mime_type aktual stream)
+    let music_url = data
+        .get("music")
+        .and_then(Value::as_str)
+        .and_then(resolve_tikwm_media_url)
+        .or_else(|| {
+            data.get("music_info")
+                .and_then(|m| m.get("play"))
+                .and_then(Value::as_str)
+                .and_then(resolve_tikwm_media_url)
+        })
+        .or(if sd_is_audio { sd_url } else { None })
+        .or(if hd_is_audio { hd_url } else { None });
+
+    if let Some(url) = music_url {
+        let low = url.to_ascii_lowercase();
+        let (ext, acodec) = if low.contains("mime_type=audio_mp4") || low.contains(".m4a") {
+            ("m4a", "mp4a")
+        } else {
+            ("mp3", "mp3")
+        };
+        formats.push(RawYtDlpFormat {
+            format_id: "tikwm-music".to_string(),
+            ext: Some(ext.to_string()),
+            protocol: Some("https".to_string()),
+            resolution: Some("audio only".to_string()),
+            vcodec: Some("none".to_string()),
+            acodec: Some(acodec.to_string()),
+            abr: Some(128.0),
+            tbr: Some(128.0),
+            url: Some(url),
+            http_headers: headers,
+            ..Default::default()
+        });
+    }
+
+    if formats.is_empty() {
+        return None;
+    }
+
+    let has_video = formats
+        .iter()
+        .any(|f| f.vcodec.as_deref() != Some("none") && f.vcodec.as_deref() != Some("image"));
+    let default_ext = if has_video {
+        "mp4"
+    } else if is_photo_slideshow {
+        "jpg"
+    } else {
+        "mp3"
+    };
+
+    Some(RawYtDlpMetadata {
+        id,
+        title,
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        uploader: author_unique.clone().or_else(|| author_nick.clone()),
+        uploader_id: author_unique,
+        creator: author_nick,
+        duration,
+        thumbnail,
+        ext: Some(default_ext.to_string()),
+        width: if has_video { Some(1080) } else { None },
+        height: if has_video { Some(1920) } else { None },
+        extractor: Some("TikTok".to_string()),
+        extractor_key: Some("TikTok".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    })
+}
+
+fn extract_tiktok_numeric_id_from_url(url: &str) -> Option<String> {
+    for marker in ["/video/", "/photo/", "/v/"] {
+        if let Some(pos) = url.find(marker) {
+            let rest = &url[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 10 {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+fn fetch_tiktok_embed_tier3(
+    agent: &ureq::Agent,
+    parsed: &ParsedPlatformUrl,
+    proxy_url: Option<&str>,
+) -> Option<RawYtDlpMetadata> {
+    let mut video_id = parsed
+        .content_id
+        .as_deref()
+        .filter(|id| id.len() >= 10 && id.bytes().all(|b| b.is_ascii_digit()))
+        .map(ToString::to_string)
+        .or_else(|| extract_tiktok_numeric_id_from_url(&parsed.normalized_url));
+
+    if video_id.is_none() {
+        let resolved = resolve_redirect_url_fast(&parsed.normalized_url, proxy_url, 5, |u| {
+            extract_tiktok_numeric_id_from_url(u).is_some()
+        })?;
+        video_id = extract_tiktok_numeric_id_from_url(&resolved);
+    }
+
+    let vid = video_id?;
+    let embed_url = format!("https://www.tiktok.com/embed/v2/{vid}");
+    let resp = agent
+        .get(&embed_url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Referer", "https://www.tiktok.com/")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let cookie_header = collect_set_cookie_header(&resp);
+    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+    headers.insert("Referer".to_string(), embed_url);
+    if !cookie_header.is_empty() {
+        headers.insert("Cookie".to_string(), cookie_header);
+    }
+
+    parse_tiktok_embed_html(&html, &vid, &parsed.normalized_url, headers)
+}
+
+/// Mem-parsing HTML halaman publik `tiktok.com/embed/v2/{id}` (`__FRONTITY_CONNECT_STATE__`)
+/// sebagai cadangan ketiga bila halaman utama maupun TikWM sedang tidak tersedia.
+pub fn parse_tiktok_embed_html(
+    html: &str,
+    video_id: &str,
+    normalized_url: &str,
+    stream_headers: HashMap<String, String>,
+) -> Option<RawYtDlpMetadata> {
+    let marker = "id=\"__FRONTITY_CONNECT_STATE__\"";
+    let marker_pos = html.find(marker)?;
+    let script_open_end = html[marker_pos..].find('>')? + marker_pos + 1;
+    let script_close = html[script_open_end..].find("</script>")? + script_open_end;
+    let raw_json = html[script_open_end..script_close].trim();
+
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let video_data = root
+        .get("source")?
+        .get("data")?
+        .as_object()?
+        .values()
+        .find_map(|entry| entry.get("videoData"))?;
+    let item = video_data.get("itemInfos")?;
+    let stream_url = item
+        .get("video")
+        .and_then(|v| v.get("urls"))
+        .and_then(Value::as_array)
+        .and_then(|urls| {
+            urls.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|u| u.starts_with("https://") || u.starts_with("http://"))
+        })?;
+
+    let w = item
+        .get("video")
+        .and_then(|v| v.get("videoMeta"))
+        .and_then(|m| m.get("width"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let h = item
+        .get("video")
+        .and_then(|v| v.get("videoMeta"))
+        .and_then(|m| m.get("height"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let duration = item
+        .get("video")
+        .and_then(|v| v.get("videoMeta"))
+        .and_then(|m| m.get("duration"))
+        .and_then(Value::as_f64);
+    let title = item
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let author = video_data
+        .get("authorInfos")
+        .and_then(|a| a.get("uniqueId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let thumbnail = item
+        .get("coversOrigin")
+        .or_else(|| item.get("covers"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("http"))
+        .map(ToString::to_string);
+
+    let formats = vec![RawYtDlpFormat {
+        format_id: "tiktok-embed".to_string(),
+        ext: Some("mp4".to_string()),
+        protocol: Some("https".to_string()),
+        resolution: match (w, h) {
+            (Some(ww), Some(hh)) if ww > 0 && hh > 0 => Some(format!("{ww}x{hh}")),
+            _ => Some("720x1280".to_string()),
+        },
+        width: w.or(Some(720)),
+        height: h.or(Some(1280)),
+        vcodec: Some("avc1".to_string()),
+        acodec: Some("mp4a".to_string()),
+        url: Some(stream_url.to_string()),
+        http_headers: stream_headers,
+        ..Default::default()
+    }];
+
+    Some(RawYtDlpMetadata {
+        id: video_id.to_string(),
+        title,
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        uploader: author.clone(),
+        uploader_id: author,
+        duration,
+        thumbnail,
+        ext: Some("mp4".to_string()),
+        width: w.or(Some(720)),
+        height: h.or(Some(1280)),
+        extractor: Some("TikTok".to_string()),
+        extractor_key: Some("TikTok".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    })
 }
 
 /// Mem-parsing HTML halaman publik TikTok (`__UNIVERSAL_DATA_FOR_REHYDRATION__`) menjadi
@@ -436,13 +980,15 @@ pub fn parse_tiktok_html(
     let raw_json = html[script_open_end..script_close].trim();
 
     let root: Value = serde_json::from_str(raw_json).ok()?;
-    let item = root
-        .get("__DEFAULT_SCOPE__")?
-        .get("webapp.video-detail")?
+    let scope = root.get("__DEFAULT_SCOPE__")?;
+    let item = scope
+        .get("webapp.video-detail")
+        .or_else(|| scope.get("webapp.reflow.video.detail"))?
         .get("itemInfo")?
         .get("itemStruct")?;
 
-    // Jika postingan berupa photo slideshow (`imagePost.images` tidak kosong), fallback ke yt-dlp
+    // Jika postingan berupa photo slideshow (`imagePost.images` tidak kosong), kembalikan `None`
+    // agar ditangani Lapis 2 (TikWM audio MP3 di Android) atau `yt-dlp` di desktop.
     if item
         .get("imagePost")
         .and_then(|p| p.get("images"))
@@ -2044,6 +2590,133 @@ mod tests {
         assert_eq!(pin_raw.formats.len(), 1);
         assert_eq!(pin_raw.formats[0].height, Some(1280));
         assert_eq!(pin_raw.duration, Some(15.0));
+    }
+
+    #[test]
+    fn parses_tikwm_api_json_with_hd_sd_and_music() {
+        let json = r#"{
+            "code": 0,
+            "msg": "success",
+            "data": {
+                "id": "7723410605687835905",
+                "title": "Indonesia itu ada siklusnya #fyp",
+                "duration": 26,
+                "cover": "/video/cover/7723410605687835905.webp",
+                "hdplay": "https://v16-notes.tiktokcdn-us.com/hd.mp4",
+                "hd_size": 1190728,
+                "play": "/video/media/play/7723410605687835905.mp4",
+                "size": 950000,
+                "music": "https://v16-ies-music.tiktokcdn-us.com/sound.mp3",
+                "author": { "unique_id": "veeclip2", "nickname": "Vee Clip" }
+            }
+        }"#;
+        let meta = parse_tikwm_api_json(json, "https://vt.tiktok.com/ZSt8EEg79")
+            .expect("TikWM JSON harus terurai");
+        assert_eq!(meta.id, "7723410605687835905");
+        assert_eq!(meta.uploader.as_deref(), Some("veeclip2"));
+        assert_eq!(meta.duration, Some(26.0));
+        assert_eq!(
+            meta.thumbnail.as_deref(),
+            Some("https://www.tikwm.com/video/cover/7723410605687835905.webp")
+        );
+        assert_eq!(meta.formats.len(), 3);
+        assert_eq!(meta.formats[0].format_id, "tikwm-hd");
+        assert_eq!(meta.formats[0].filesize, Some(1_190_728));
+        assert_eq!(
+            meta.formats[1].url.as_deref(),
+            Some("https://www.tikwm.com/video/media/play/7723410605687835905.mp4")
+        );
+        assert_eq!(meta.formats[2].ext.as_deref(), Some("mp3"));
+    }
+
+    #[test]
+    fn parses_tikwm_photo_slideshow_to_jpg_photos_and_audio() {
+        let json = r#"{
+            "code": 0,
+            "data": {
+                "id": "7721190460546501896",
+                "title": "Slide foto keren",
+                "duration": 0,
+                "hdplay": "https://v16-ies-music.tiktokcdn-us.com/track?mime_type=audio_mp4",
+                "play": "https://v16-ies-music.tiktokcdn-us.com/track?mime_type=audio_mp4",
+                "music": "https://v16-ies-music.tiktokcdn-us.com/sound?mime_type=audio_mp4",
+                "images": ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"],
+                "author": { "unique_id": "techgithub" }
+            }
+        }"#;
+        let meta = parse_tikwm_api_json(json, "https://vt.tiktok.com/ZSt8otBP3")
+            .expect("Slideshow TikTok harus menyediakan foto JPG + audio");
+        assert_eq!(meta.duration, None);
+        assert_eq!(meta.ext.as_deref(), Some("jpg"));
+        assert_eq!(meta.formats.len(), 3);
+        assert_eq!(meta.formats[0].ext.as_deref(), Some("jpg"));
+        assert_eq!(meta.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(meta.formats[0].resolution.as_deref(), Some("Foto 1/2"));
+        assert_eq!(meta.formats[1].resolution.as_deref(), Some("Foto 2/2"));
+        assert_eq!(meta.formats[2].ext.as_deref(), Some("m4a"));
+    }
+
+    #[test]
+    fn parses_tiktok_reflow_and_embed_v2_fallbacks() {
+        let reflow_html = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{
+            "__DEFAULT_SCOPE__": {
+                "webapp.reflow.video.detail": {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "7723410605687835905",
+                            "desc": "Video Reflow",
+                            "author": { "uniqueId": "reflow_user" },
+                            "video": {
+                                "duration": 15,
+                                "width": 720,
+                                "height": 1280,
+                                "playAddr": "https://v16.tiktokcdn.com/reflow.mp4"
+                            }
+                        }
+                    }
+                }
+            }
+        }</script>"#;
+        let m1 = parse_tiktok_html(
+            reflow_html,
+            "https://vt.tiktok.com/ZSt8otBF",
+            HashMap::new(),
+        )
+        .expect("webapp.reflow.video.detail harus terbaca");
+        assert_eq!(m1.title.as_deref(), Some("Video Reflow"));
+
+        let embed_html = r#"<script id="__FRONTITY_CONNECT_STATE__">{
+            "source": {
+                "data": {
+                    "/embed/v2/7723410605687835905": {
+                        "videoData": {
+                            "authorInfos": { "uniqueId": "embed_user" },
+                            "itemInfos": {
+                                "text": "Video Embed",
+                                "coversOrigin": ["https://p16.tiktokcdn.com/cover.jpg"],
+                                "video": {
+                                    "urls": ["https://v16.tiktokcdn.com/embed.mp4"],
+                                    "videoMeta": { "width": 720, "height": 1280, "duration": 12 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }</script>"#;
+        let m2 = parse_tiktok_embed_html(
+            embed_html,
+            "7723410605687835905",
+            "https://vt.tiktok.com/ZSt8otBF",
+            HashMap::new(),
+        )
+        .expect("embed v2 harus terbaca");
+        assert_eq!(m2.title.as_deref(), Some("Video Embed"));
+        assert_eq!(m2.uploader.as_deref(), Some("embed_user"));
+        assert_eq!(
+            m2.formats[0].url.as_deref(),
+            Some("https://v16.tiktokcdn.com/embed.mp4")
+        );
     }
 
     #[tokio::test]

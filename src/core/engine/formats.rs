@@ -203,8 +203,16 @@ const STANDARD_VIDEO_HEIGHTS: [u32; 9] = [144, 240, 360, 480, 720, 1080, 1440, 2
 /// Membangun katalog kualitas terstruktur (Video / Audio / Subtitle) yang bersih tanpa duplikat
 /// codec acak maupun resolusi perantara yang membingungkan.
 pub fn build_structured_quality_catalog(media: &MediaInfo) -> StructuredQualityCatalog {
-    let raw_videos: Vec<&FormatOption> =
-        media.formats.iter().filter(|f| !f.is_audio_only).collect();
+    let raw_images: Vec<&FormatOption> = media
+        .formats
+        .iter()
+        .filter(|f| f.vcodec.as_deref() == Some("image"))
+        .collect();
+    let raw_videos: Vec<&FormatOption> = media
+        .formats
+        .iter()
+        .filter(|f| !f.is_audio_only && f.vcodec.as_deref() != Some("image"))
+        .collect();
     let raw_audios: Vec<&FormatOption> = media.formats.iter().filter(|f| f.is_audio_only).collect();
 
     let has_any_audio = !raw_audios.is_empty() || raw_videos.iter().any(|v| v.has_audio);
@@ -243,6 +251,36 @@ pub fn build_structured_quality_catalog(media: &MediaInfo) -> StructuredQualityC
     };
 
     let mut videos = Vec::new();
+    let total_images = raw_images.len();
+    for (idx, img) in raw_images.iter().enumerate() {
+        let stem = if total_images > 1 {
+            format!("{default_stem} - Slide {}", idx + 1)
+        } else {
+            default_stem.clone()
+        };
+        let ext = img.extension.to_ascii_lowercase();
+        let direct_plan = to_direct_source(img).map(|stream| FastDownloadPlan {
+            mode: FastDownloadMode::SingleStream {
+                stream,
+                output_ext: ext.clone(),
+            },
+            filename_stem: stem,
+        });
+        videos.push(StructuredVideoOption {
+            resolution_label: img
+                .resolution
+                .clone()
+                .unwrap_or_else(|| "Foto HD".to_string()),
+            container_label: ext.to_ascii_uppercase(),
+            quality_tag: Some("Foto".to_string()),
+            dimensions: None,
+            codec_hint: Some("JPG".to_string()),
+            estimated_filesize_bytes: img.filesize_bytes,
+            preset: DownloadQualityPreset::Custom(img.format_id.clone()),
+            direct_plan,
+        });
+    }
+
     for (height, fmt) in best_video_by_height.into_iter().rev() {
         let resolution_label = if height > 0 {
             format!("{height}p")
@@ -622,14 +660,15 @@ pub fn resolve_fast_plan_from_formats(
             } else {
                 let single_fmt = formats.iter().find(|f| f.format_id == first_branch)?;
                 let stream = to_direct_source(single_fmt)?;
-                let out_ext = if single_fmt.is_audio_only {
+                let is_image = single_fmt.vcodec.as_deref() == Some("image");
+                let out_ext = if single_fmt.is_audio_only || is_image {
                     single_fmt.extension.to_ascii_lowercase()
                 } else if single_fmt.extension.eq_ignore_ascii_case("gif") {
                     "gif".to_string()
                 } else {
                     "mp4".to_string()
                 };
-                if !single_fmt.is_audio_only && !single_fmt.has_audio {
+                if !is_image && !single_fmt.is_audio_only && !single_fmt.has_audio {
                     if let Some(a_src) = best_m4a.or(best_audio).and_then(to_direct_source) {
                         return Some(FastDownloadPlan {
                             mode: FastDownloadMode::DualStreamRemux {
@@ -668,7 +707,8 @@ pub fn resolve_fast_plan_from_formats(
                 _ => None,
             }?;
             let v_src = to_direct_source(v_fmt)?;
-            if v_fmt.has_audio || best_audio.is_none() {
+            let is_image = v_fmt.vcodec.as_deref() == Some("image");
+            if is_image || v_fmt.has_audio || best_audio.is_none() {
                 Some(FastDownloadPlan {
                     mode: FastDownloadMode::SingleStream {
                         stream: v_src,
@@ -779,6 +819,7 @@ fn friendly_codec_name(raw: &str) -> String {
 /// Format non-media (seperti storyboard `mhtml`), duplikat audio `-drc`, serta variasi HLS/codec
 /// berlebih diringkas sehingga setiap resolusi & ekstensi menampilkan kandidat paling kompatibel.
 pub fn normalize_formats(raw_formats: &[RawYtDlpFormat]) -> Vec<FormatOption> {
+    let mut image_candidates: Vec<FormatOption> = Vec::new();
     let mut video_candidates: HashMap<(u32, String, bool), RankedFormat> = HashMap::new();
     let mut audio_candidates: HashMap<(String, u32), RankedFormat> = HashMap::new();
 
@@ -786,6 +827,16 @@ pub fn normalize_formats(raw_formats: &[RawYtDlpFormat]) -> Vec<FormatOption> {
         let Some(candidate) = parse_single_format(raw) else {
             continue;
         };
+
+        if candidate.option.vcodec.as_deref() == Some("image") {
+            if !image_candidates
+                .iter()
+                .any(|existing| existing.format_id == candidate.option.format_id)
+            {
+                image_candidates.push(candidate.option);
+            }
+            continue;
+        }
 
         if candidate.option.is_audio_only {
             let key = (
@@ -854,10 +905,10 @@ pub fn normalize_formats(raw_formats: &[RawYtDlpFormat]) -> Vec<FormatOption> {
             .then_with(|| a.option.format_id.cmp(&b.option.format_id))
     });
 
-    videos
+    image_candidates
         .into_iter()
-        .chain(audios)
-        .map(|entry| entry.option)
+        .chain(videos.into_iter().map(|entry| entry.option))
+        .chain(audios.into_iter().map(|entry| entry.option))
         .collect()
 }
 
@@ -1174,8 +1225,9 @@ fn parse_single_format(raw: &RawYtDlpFormat) -> Option<RankedFormat> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
+    let is_explicit_image = raw.vcodec.as_deref() == Some("image");
     if let Some(ext) = ext_raw.as_deref() {
-        if NON_MEDIA_EXTENSIONS.contains(&ext) {
+        if NON_MEDIA_EXTENSIONS.contains(&ext) && !is_explicit_image {
             return None;
         }
     }
