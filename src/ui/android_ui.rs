@@ -2464,6 +2464,7 @@ fn show_android_download_card(
                         title: title.to_string(),
                         items,
                         start_index: 0,
+                        origin_rect: Some(thumb_rect),
                     })
                 };
 

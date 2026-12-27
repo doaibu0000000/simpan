@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -210,8 +210,17 @@ impl RawImageCache {
 
 static RAW_IMAGE_CACHE: OnceLock<Mutex<RawImageCache>> = OnceLock::new();
 
+type SingleFlightResult = Result<Arc<Vec<u8>>, String>;
+type SingleFlightSlot = Arc<(Mutex<Option<SingleFlightResult>>, Condvar)>;
+
+static IN_FLIGHT_IMAGES: OnceLock<Mutex<HashMap<String, SingleFlightSlot>>> = OnceLock::new();
+
 fn raw_image_cache() -> &'static Mutex<RawImageCache> {
     RAW_IMAGE_CACHE.get_or_init(|| Mutex::new(RawImageCache::new()))
+}
+
+fn in_flight_images() -> &'static Mutex<HashMap<String, SingleFlightSlot>> {
+    IN_FLIGHT_IMAGES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Mengambil byte gambar mentah dari RAM cache dalam < 0,01 ms tanpa jaringan (jika sudah dimuat).
@@ -226,8 +235,8 @@ pub fn get_cached_image_bytes(url: &str) -> Option<Arc<Vec<u8>>> {
         .and_then(|cache| cache.get(trimmed))
 }
 
-/// Mengambil byte gambar melalui RAM cache bersama terlebih dulu, dan hanya mengunduh lewat
-/// pool Keep-Alive bila belum tersedia di RAM (menghilangkan unduhan ganda thumbnail vs HD).
+/// Mengambil byte gambar melalui RAM cache bersama + deduplikasi *single-flight* per URL
+/// sehingga thumbnail dan penampil HD tidak pernah mengunduh berkas JPEG yang sama dua kali.
 pub fn fetch_image_bytes_cached(
     url: &str,
     proxy_url: Option<&str>,
@@ -238,13 +247,53 @@ pub fn fetch_image_bytes_cached(
     if let Some(hit) = get_cached_image_bytes(trimmed) {
         return Ok(hit);
     }
-    let bytes = Arc::new(fetch_bytes_blocking(
-        trimmed, proxy_url, timeout, max_bytes,
-    )?);
-    if let Ok(mut cache) = raw_image_cache().lock() {
-        cache.insert(trimmed.to_string(), Arc::clone(&bytes));
+
+    let key = trimmed.to_string();
+    let (slot, is_owner) = {
+        let mut map = in_flight_images().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = get_cached_image_bytes(trimmed) {
+            return Ok(hit);
+        }
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let fresh: SingleFlightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+            map.insert(key.clone(), Arc::clone(&fresh));
+            (fresh, true)
+        }
+    };
+
+    if !is_owner {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        return guard
+            .clone()
+            .unwrap_or_else(|| Err("Unduhan gambar dibatalkan.".to_string()));
     }
-    Ok(bytes)
+
+    let result: SingleFlightResult =
+        fetch_bytes_blocking(trimmed, proxy_url, timeout, max_bytes).map(Arc::new);
+    if let Ok(ref bytes) = result {
+        if let Ok(mut cache) = raw_image_cache().lock() {
+            cache.insert(key.clone(), Arc::clone(bytes));
+        }
+    }
+
+    {
+        let mut map = in_flight_images().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&key);
+    }
+    {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(result.clone());
+        cvar.notify_all();
+    }
+
+    result
 }
 
 /// Melepas pool koneksi Keep-Alive dan RAM cache byte gambar mentah ketika aplikasi menganggur.

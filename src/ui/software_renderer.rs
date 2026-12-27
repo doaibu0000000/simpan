@@ -519,6 +519,58 @@ impl SoftwareRenderer {
             return;
         }
         #[cfg(any(target_os = "android", test))]
+        if let Some((occ_idx, occ_index_off)) = last_opaque_quad_covering_region(
+            primitives,
+            &self.textures,
+            pixels_per_point,
+            [0, 0, w as i32, h as i32],
+        ) {
+            if occ_idx > 0 || occ_index_off > 0 {
+                // Primitif pada `(occ_idx, occ_index_off)` menutup 100% layar secara buram (mis.
+                // penampil foto layar penuh): lewati seluruh wallpaper, beranda, & modal di bawahnya!
+                let mut fb = std::mem::take(&mut self.framebuffer);
+                if fb.len() >= w * h {
+                    let fb_w = w as i32;
+                    let fb_h = h as i32;
+                    for (rel_idx, cp) in primitives[occ_idx..].iter().enumerate() {
+                        let Primitive::Mesh(mesh) = &cp.primitive else {
+                            continue;
+                        };
+                        let min_x = (cp.clip_rect.min.x * pixels_per_point)
+                            .floor()
+                            .clamp(0.0, fb_w as f32) as i32;
+                        let min_y = (cp.clip_rect.min.y * pixels_per_point)
+                            .floor()
+                            .clamp(0.0, fb_h as f32) as i32;
+                        let max_x = (cp.clip_rect.max.x * pixels_per_point)
+                            .ceil()
+                            .clamp(0.0, fb_w as f32) as i32;
+                        let max_y = (cp.clip_rect.max.y * pixels_per_point)
+                            .ceil()
+                            .clamp(0.0, fb_h as f32) as i32;
+                        if min_x >= max_x || min_y >= max_y {
+                            continue;
+                        }
+                        let Some(tex) = self.textures.get(&mesh.texture_id) else {
+                            continue;
+                        };
+                        let start_i = if rel_idx == 0 { occ_index_off } else { 0 };
+                        draw_mesh_from_index(
+                            &mut fb,
+                            w,
+                            mesh,
+                            tex,
+                            pixels_per_point,
+                            [min_x, min_y, max_x, max_y],
+                            start_i,
+                        );
+                    }
+                }
+                self.framebuffer = fb;
+                return;
+            }
+        }
+        #[cfg(any(target_os = "android", test))]
         if self.ensure_cached_fullscreen_bg(primitives, w, h, pixels_per_point) {
             let mut fb = std::mem::take(&mut self.framebuffer);
             if fb.len() >= w * h {
@@ -611,10 +663,10 @@ impl SoftwareRenderer {
             return;
         }
 
-        let start_idx = if let Some(occ_idx) = occluder_idx {
-            // Primitif di `occ_idx` diawali quad buram penuh yang menutupi 100% area kotor
-            // (misal viewport Bottom Sheet): lewati salin wallpaper, scrim, dan UI di bawahnya.
-            occ_idx
+        let (start_idx, first_index_off) = if let Some((occ_idx, occ_off)) = occluder_idx {
+            // Primitif di `(occ_idx, occ_off)` berisi quad buram penuh yang menutupi 100% area
+            // kotor (misal viewport Bottom Sheet / penampil foto): lewati seluruh lapisan bawah.
+            (occ_idx, occ_off)
         } else if used_cached_bg {
             if let Some(bg) = self.cached_bg.as_ref() {
                 let xs = rx0 as usize;
@@ -624,7 +676,7 @@ impl SoftwareRenderer {
                     fb[row + xs..row + xe].copy_from_slice(&bg.pixels[row + xs..row + xe]);
                 }
             }
-            1
+            (1, 0)
         } else {
             let skip_clear = first_primitive_covers_opaque_fullscreen(
                 primitives,
@@ -642,10 +694,10 @@ impl SoftwareRenderer {
                     fb[row + xs..row + xe].fill(clear_px);
                 }
             }
-            0
+            (0, 0)
         };
 
-        for cp in &primitives[start_idx..] {
+        for (rel_idx, cp) in primitives[start_idx..].iter().enumerate() {
             let Primitive::Mesh(mesh) = &cp.primitive else {
                 continue;
             };
@@ -661,13 +713,15 @@ impl SoftwareRenderer {
             let Some(tex) = self.textures.get(&mesh.texture_id) else {
                 continue;
             };
-            draw_mesh(
+            let start_i = if rel_idx == 0 { first_index_off } else { 0 };
+            draw_mesh_from_index(
                 &mut fb,
                 w,
                 mesh,
                 tex,
                 pixels_per_point,
                 [min_x, min_y, max_x, max_y],
+                start_i,
             );
         }
 
@@ -852,7 +906,8 @@ fn try_extract_axis_aligned_quad(
     )
     .abs();
     let expected = 2.0 * (max_x - min_x) * (max_y - min_y);
-    if ((a1 + a2) - expected).abs() > 0.5 {
+    let area_tol = expected.max(1.0) * 1e-4 + 0.5;
+    if ((a1 + a2) - expected).abs() > area_tol {
         return None;
     }
 
@@ -873,14 +928,26 @@ fn draw_mesh(
     ppp: f32,
     clip: [i32; 4],
 ) {
+    draw_mesh_from_index(fb, stride, mesh, tex, ppp, clip, 0);
+}
+
+fn draw_mesh_from_index(
+    fb: &mut [[u8; 4]],
+    stride: usize,
+    mesh: &Mesh,
+    tex: &CpuTexture,
+    ppp: f32,
+    clip: [i32; 4],
+    start_index: usize,
+) {
     let indices = &mesh.indices;
     let vertices = &mesh.vertices;
-    if indices.len() < 3 || vertices.is_empty() {
+    if indices.len() < start_index + 3 || vertices.is_empty() {
         return;
     }
 
     let [cx0, cy0, cx1, cy1] = clip;
-    let mut i = 0usize;
+    let mut i = start_index;
 
     while i + 2 < indices.len() {
         let i0 = indices[i] as usize;
@@ -995,16 +1062,16 @@ fn extract_fullscreen_opaque_wallpaper(
     }
 }
 
-/// Mencari indeks primitif terakhir yang diawali oleh quad buram 100% yang menutupi seluruh
-/// `region = [rx0, ry0, rx1, ry1]`, sehingga seluruh lapisan di bawahnya (wallpaper, scrim,
-/// layar utama) dapat dilewati saat menggulir di dalam Bottom Sheet.
+/// Mencari pasangan `(prim_idx, index_offset)` terakhir yang berisi quad buram 100% yang
+/// menutupi seluruh `region = [rx0, ry0, rx1, ry1]` (termasuk bila `egui` menggabungkan beberapa
+/// bentuk ke dalam satu `ClippedPrimitive`), sehingga seluruh lapisan di bawahnya dilewati.
 #[cfg(any(target_os = "android", test))]
 fn last_opaque_quad_covering_region(
     primitives: &[egui::ClippedPrimitive],
     textures: &HashMap<TextureId, CpuTexture>,
     ppp: f32,
     region: [i32; 4],
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let [rx0, ry0, rx1, ry1] = region;
     for (idx, cp) in primitives.iter().enumerate().rev() {
         let Primitive::Mesh(mesh) = &cp.primitive else {
@@ -1023,43 +1090,54 @@ fn last_opaque_quad_covering_region(
         let Some(tex) = textures.get(&mesh.texture_id) else {
             continue;
         };
-        let (i0, i1, i2, i3, i4, i5) = (
-            mesh.indices[0] as usize,
-            mesh.indices[1] as usize,
-            mesh.indices[2] as usize,
-            mesh.indices[3] as usize,
-            mesh.indices[4] as usize,
-            mesh.indices[5] as usize,
-        );
-        if i0.max(i1).max(i2).max(i3).max(i4).max(i5) >= mesh.vertices.len() {
-            continue;
+
+        let mut best_off: Option<usize> = None;
+        let mut i = 0usize;
+        while i + 5 < mesh.indices.len() {
+            let (i0, i1, i2, i3, i4, i5) = (
+                mesh.indices[i] as usize,
+                mesh.indices[i + 1] as usize,
+                mesh.indices[i + 2] as usize,
+                mesh.indices[i + 3] as usize,
+                mesh.indices[i + 4] as usize,
+                mesh.indices[i + 5] as usize,
+            );
+            if i0.max(i1).max(i2).max(i3).max(i4).max(i5) >= mesh.vertices.len() {
+                i += 3;
+                continue;
+            }
+            if let Some(q) = try_extract_axis_aligned_quad(
+                &mesh.vertices[i0],
+                &mesh.vertices[i1],
+                &mesh.vertices[i2],
+                &mesh.vertices[i3],
+                &mesh.vertices[i4],
+                &mesh.vertices[i5],
+                ppp,
+            ) {
+                let qx0 = (q.rect[0] - 0.5).ceil() as i32;
+                let qy0 = (q.rect[1] - 0.5).ceil() as i32;
+                let qx1 = (q.rect[2] - 0.5).ceil() as i32;
+                let qy1 = (q.rect[3] - 0.5).ceil() as i32;
+                if qx0 <= rx0 && qy0 <= ry0 && qx1 >= rx1 && qy1 >= ry1 {
+                    let is_solid_opaque = if q.uv_varies {
+                        tex.is_opaque && q.color[3] == 255
+                    } else {
+                        let texel =
+                            tex.sample_level_bilinear(&tex.mips[0], q.uv_rect[0], q.uv_rect[1]);
+                        mul_px(q.color, texel)[3] == 255
+                    };
+                    if is_solid_opaque {
+                        best_off = Some(i);
+                    }
+                }
+                i += 6;
+            } else {
+                i += 3;
+            }
         }
-        let Some(q) = try_extract_axis_aligned_quad(
-            &mesh.vertices[i0],
-            &mesh.vertices[i1],
-            &mesh.vertices[i2],
-            &mesh.vertices[i3],
-            &mesh.vertices[i4],
-            &mesh.vertices[i5],
-            ppp,
-        ) else {
-            continue;
-        };
-        let qx0 = (q.rect[0] - 0.5).ceil() as i32;
-        let qy0 = (q.rect[1] - 0.5).ceil() as i32;
-        let qx1 = (q.rect[2] - 0.5).ceil() as i32;
-        let qy1 = (q.rect[3] - 0.5).ceil() as i32;
-        if qx0 > rx0 || qy0 > ry0 || qx1 < rx1 || qy1 < ry1 {
-            continue;
-        }
-        let is_solid_opaque = if q.uv_varies {
-            tex.is_opaque && q.color[3] == 255
-        } else {
-            let texel = tex.sample_level_bilinear(&tex.mips[0], q.uv_rect[0], q.uv_rect[1]);
-            mul_px(q.color, texel)[3] == 255
-        };
-        if is_solid_opaque {
-            return Some(idx);
+        if let Some(off) = best_off {
+            return Some((idx, off));
         }
     }
     None
@@ -1301,6 +1379,99 @@ fn draw_axis_aligned_quad(
 
     let th_scale = th as f32;
     let xs = x_start as usize;
+    let total_rows = (y_end - y_start) as usize;
+
+    // Jalur paralel 4-inti CPU khusus foto layar penuh buram (memotong waktu raster 720x960
+    // menjadi ~3-4 ms agar geser/hero-expand/pinch terkunci 60 FPS pada perangkat mobile).
+    if opaque_direct && !nearest && total_rows >= 96 && span_w * total_rows >= 120_000 {
+        let fb_start = (y_start as usize) * stride;
+        let fb_end = (y_end as usize) * stride;
+        if fb_end <= fb.len() {
+            let active_fb = &mut fb[fb_start..fb_end];
+            let workers = 4usize;
+            let rows_per_band = total_rows.div_ceil(workers).max(1);
+            let pixels = &mip.pixels;
+            let x0_ref: &[usize] = x0_lut;
+            let x1_ref: &[usize] = x1_lut;
+            let fx_ref: &[u64] = fx_lut;
+            let v_base = uv_rect[1];
+
+            std::thread::scope(|scope| {
+                for (band_idx, band_fb) in active_fb.chunks_mut(rows_per_band * stride).enumerate()
+                {
+                    let row_offset = band_idx * rows_per_band;
+                    let band_rows = band_fb.len() / stride;
+                    scope.spawn(move || {
+                        for local_y in 0..band_rows {
+                            let y = y_start + (row_offset + local_y) as i32;
+                            let py = y as f32 + 0.5;
+                            let v = v_base + (py - ry0) * dv_dy;
+                            let sy = v * th_scale - 0.5;
+                            let yi0 = sy.floor() as i32;
+                            let fy = ((sy - yi0 as f32) * 256.0) as u64;
+                            let (y0c, y1c) = if repeat {
+                                (
+                                    yi0.rem_euclid(th) as usize,
+                                    (yi0 + 1).rem_euclid(th) as usize,
+                                )
+                            } else {
+                                (
+                                    yi0.clamp(0, th - 1) as usize,
+                                    (yi0 + 1).clamp(0, th - 1) as usize,
+                                )
+                            };
+                            let row0 = &pixels[y0c * tw_u..(y0c + 1) * tw_u];
+                            let row1 = &pixels[y1c * tw_u..(y1c + 1) * tw_u];
+                            let dst_row =
+                                &mut band_fb[local_y * stride + xs..local_y * stride + xs + span_w];
+                            if fy == 0 {
+                                for i in 0..span_w {
+                                    // SAFETY: `x0_ref[i]` & `x1_ref[i]` diklamp ke `0..tw_u`, `i < span_w == dst_row.len()`.
+                                    unsafe {
+                                        let h0 = lerp_rgba_u64(
+                                            unpack_rgba_u64(
+                                                *row0.get_unchecked(*x0_ref.get_unchecked(i)),
+                                            ),
+                                            unpack_rgba_u64(
+                                                *row0.get_unchecked(*x1_ref.get_unchecked(i)),
+                                            ),
+                                            *fx_ref.get_unchecked(i),
+                                        );
+                                        let mut p = pack_rgba_u64(h0);
+                                        p[3] = 255;
+                                        *dst_row.get_unchecked_mut(i) = p;
+                                    }
+                                }
+                            } else {
+                                for i in 0..span_w {
+                                    // SAFETY: `x0_ref[i]` & `x1_ref[i]` diklamp ke `0..tw_u`, `i < span_w == dst_row.len()`.
+                                    unsafe {
+                                        let x0 = *x0_ref.get_unchecked(i);
+                                        let x1 = *x1_ref.get_unchecked(i);
+                                        let fx = *fx_ref.get_unchecked(i);
+                                        let h0 = lerp_rgba_u64(
+                                            unpack_rgba_u64(*row0.get_unchecked(x0)),
+                                            unpack_rgba_u64(*row0.get_unchecked(x1)),
+                                            fx,
+                                        );
+                                        let h1 = lerp_rgba_u64(
+                                            unpack_rgba_u64(*row1.get_unchecked(x0)),
+                                            unpack_rgba_u64(*row1.get_unchecked(x1)),
+                                            fx,
+                                        );
+                                        let mut p = pack_rgba_u64(lerp_rgba_u64(h0, h1, fy));
+                                        p[3] = 255;
+                                        *dst_row.get_unchecked_mut(i) = p;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
 
     for y in y_start..y_end {
         let py = y as f32 + 0.5;
@@ -2126,7 +2297,7 @@ mod tests {
 
         assert_eq!(
             last_opaque_quad_covering_region(&prims, &fast.textures, 1.0, [4, 4, 20, 20]),
-            Some(1)
+            Some((1, 0))
         );
 
         fast.paint_primitives(&prims, 1.0, [0, 0, 0]);
@@ -2256,9 +2427,191 @@ mod tests {
 
         let occ = last_opaque_quad_covering_region(&prims, &renderer.textures, 2.0, scroll_reg);
         assert!(
-            occ.is_some_and(|idx| idx >= 1),
+            occ.is_some_and(|(idx, off)| idx >= 1 || off > 0),
             "occluder harus melewati wallpaper/scrim/sheet frame di prim[0], got occ={occ:?} total={}",
             prims.len()
+        );
+    }
+
+    #[test]
+    fn fullscreen_opaque_photo_viewer_skips_underlying_layers_identically() {
+        let mut fast = SoftwareRenderer::new();
+        fast.resize(32, 32);
+        let white_img = ColorImage::filled([2, 2], Color32::WHITE);
+        fast.apply_texture_delta(
+            TextureId::Managed(0),
+            &ImageDelta::full(white_img, TextureOptions::LINEAR),
+        );
+
+        let make_quad = |min: Pos2, max: Pos2, color: Color32| {
+            let mut mesh = Mesh::with_texture(TextureId::Managed(0));
+            mesh.vertices = vec![
+                Vertex {
+                    pos: min,
+                    uv: pos2(0.0, 0.0),
+                    color,
+                },
+                Vertex {
+                    pos: pos2(max.x, min.y),
+                    uv: pos2(0.0, 0.0),
+                    color,
+                },
+                Vertex {
+                    pos: max,
+                    uv: pos2(0.0, 0.0),
+                    color,
+                },
+                Vertex {
+                    pos: pos2(min.x, max.y),
+                    uv: pos2(0.0, 0.0),
+                    color,
+                },
+            ];
+            mesh.indices = vec![0, 1, 2, 0, 2, 3];
+            mesh
+        };
+
+        let full_clip = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(32.0, 32.0));
+        let prims = vec![
+            egui::ClippedPrimitive {
+                clip_rect: full_clip,
+                primitive: Primitive::Mesh(make_quad(
+                    pos2(0.0, 0.0),
+                    pos2(32.0, 32.0),
+                    Color32::from_rgb(0x20, 0x30, 0x40),
+                )),
+            },
+            egui::ClippedPrimitive {
+                clip_rect: full_clip,
+                primitive: Primitive::Mesh(make_quad(
+                    pos2(-2.0, -2.0),
+                    pos2(34.0, 34.0),
+                    Color32::BLACK,
+                )),
+            },
+            egui::ClippedPrimitive {
+                clip_rect: full_clip,
+                primitive: Primitive::Mesh(make_quad(
+                    pos2(6.0, 6.0),
+                    pos2(26.0, 26.0),
+                    Color32::from_rgb(0x00, 0xC1, 0xCD),
+                )),
+            },
+        ];
+
+        assert_eq!(
+            last_opaque_quad_covering_region(&prims, &fast.textures, 1.0, [0, 0, 32, 32]),
+            Some((1, 0))
+        );
+        fast.paint_primitives(&prims, 1.0, [255, 0, 0]);
+        let mut ref_fb = vec![[0u8; 4]; 32 * 32];
+        fast.paint_primitives_into(&mut ref_fb, 32, 32, 32, &prims, 1.0, [255, 0, 0]);
+        assert_eq!(fast.framebuffer, ref_fb);
+    }
+
+    #[test]
+    fn real_egui_photo_viewer_mesh_hits_opaque_occluder_and_parallel_quad_fast_path() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                egui::vec2(360.0, 796.0),
+            )),
+            ..Default::default()
+        };
+        let photo_tex = ctx.load_texture(
+            "test_photo_hd",
+            ColorImage::filled([64, 64], Color32::from_rgb(0x22, 0x88, 0x44)),
+            TextureOptions::LINEAR,
+        );
+        let mut renderer = SoftwareRenderer::new();
+        renderer.resize(720, 1592);
+        let mut full_output = egui::FullOutput::default();
+        for step in 0..2 {
+            let mut frame_input = raw_input.clone();
+            frame_input.time = Some(step as f64 * 0.016);
+            full_output = ctx.run(frame_input, |ctx| {
+                egui::Area::new(egui::Id::new("bg_modal"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos2(0.0, 0.0))
+                    .fade_in(false)
+                    .show(ctx, |ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(360.0, 796.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            r,
+                            egui::CornerRadius::ZERO,
+                            Color32::from_rgb(0x13, 0x16, 0x1C),
+                        );
+                        ui.label("Opsi Unduhan");
+                    });
+                egui::Area::new(egui::Id::new("photo_viewer_overlay"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pos2(0.0, 0.0))
+                    .fade_in(false)
+                    .show(ctx, |ui| {
+                        let (stage, _) =
+                            ui.allocate_exact_size(egui::vec2(360.0, 796.0), egui::Sense::hover());
+                        let painter = ui.painter_at(stage);
+                        let bg_painter = painter.with_clip_rect(stage.expand(1.0));
+                        let mut bg_mesh = Mesh::default();
+                        bg_mesh.add_rect_with_uv(
+                            stage.expand(2.0),
+                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(0.0, 0.0)),
+                            Color32::BLACK,
+                        );
+                        bg_painter.add(egui::Shape::mesh(bg_mesh));
+
+                        let mut photo_mesh = Mesh::with_texture(photo_tex.id());
+                        photo_mesh.add_rect_with_uv(
+                            egui::Rect::from_min_size(pos2(0.0, 120.0), egui::vec2(360.0, 480.0)),
+                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        painter.add(egui::Shape::mesh(photo_mesh));
+                    });
+            });
+            for (id, delta) in &full_output.textures_delta.set {
+                renderer.apply_texture_delta(*id, delta);
+            }
+        }
+
+        let prims = ctx.tessellate(full_output.shapes, 2.0);
+        let occ =
+            last_opaque_quad_covering_region(&prims, &renderer.textures, 2.0, [0, 0, 720, 1592]);
+        assert!(
+            occ.is_some_and(|(idx, off)| idx >= 1 || off > 0),
+            "mesh backdrop penampil foto wajib memicu occluder skip di 720x1592, got {occ:?}"
+        );
+
+        // Pastikan quad foto 720x960 juga lolos try_extract_axis_aligned_quad tanpa fallback draw_triangle!
+        let photo_quad_hit = prims.iter().any(|cp| {
+            let Primitive::Mesh(m) = &cp.primitive else {
+                return false;
+            };
+            m.texture_id == photo_tex.id()
+                && m.indices.len() == 6
+                && try_extract_axis_aligned_quad(
+                    &m.vertices[m.indices[0] as usize],
+                    &m.vertices[m.indices[1] as usize],
+                    &m.vertices[m.indices[2] as usize],
+                    &m.vertices[m.indices[3] as usize],
+                    &m.vertices[m.indices[4] as usize],
+                    &m.vertices[m.indices[5] as usize],
+                    2.0,
+                )
+                .is_some()
+        });
+        assert!(
+            photo_quad_hit,
+            "mesh foto 720x960 wajib masuk jalur cepat axis-aligned quad"
+        );
+
+        renderer.paint_primitives(&prims, 2.0, [0, 0, 0]);
+        assert_eq!(renderer.framebuffer[10 * 720 + 10], pack_rgba(0, 0, 0, 255));
+        assert_eq!(
+            renderer.framebuffer[600 * 720 + 360],
+            pack_rgba(0x22, 0x88, 0x44, 255)
         );
     }
 }

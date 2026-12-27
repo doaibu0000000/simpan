@@ -23,7 +23,7 @@ use crate::ui::theme::{card_frame, SimpanPalette, ThemeMode};
 use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
 
 /// Aksi pada satu kartu tugas unduhan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DownloadRowAction {
     None,
     Cancel(String),
@@ -35,6 +35,7 @@ pub enum DownloadRowAction {
         title: String,
         items: Vec<GalleryPhotoItem>,
         start_index: usize,
+        origin_rect: Option<egui::Rect>,
     },
     RevealInFolder {
         output_path: Option<String>,

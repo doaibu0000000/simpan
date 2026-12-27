@@ -676,8 +676,16 @@ impl SimpanApp {
                     .collect();
                 if !slide_urls.is_empty() {
                     self.thumbnails.prefetch_urls(
-                        &slide_urls,
-                        6,
+                        &slide_urls[..slide_urls.len().min(4)],
+                        2,
+                        self.settings.proxy_url.as_deref(),
+                        self.runtime.handle(),
+                        &self.ctx,
+                    );
+                    // Pra-dekode HD 2 slide pertama di latar belakang (berbagi 1 unduhan lewat
+                    // single-flight cache) agar ketuk thumbnail langsung tampil tajam 0 ms.
+                    self.photo_viewer.prewarm_urls(
+                        &slide_urls[..slide_urls.len().min(2)],
                         self.settings.proxy_url.as_deref(),
                         self.runtime.handle(),
                         &self.ctx,
@@ -861,6 +869,7 @@ impl SimpanApp {
             .unwrap_or_else(|| media.url.clone());
 
         self.download_options.close();
+        self.photo_viewer.clear_prewarm();
         self.url_text.clear();
         self.url_error = None;
         self.prefetch_debounce_candidate = None;
@@ -990,6 +999,7 @@ impl SimpanApp {
             .unwrap_or_else(|| media.url.clone());
 
         self.download_options.close();
+        self.photo_viewer.clear_prewarm();
         self.url_text.clear();
         self.url_error = None;
         self.prefetch_debounce_candidate = None;
@@ -1916,14 +1926,16 @@ impl SimpanApp {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn dismiss_active_android_overlay(&mut self) -> bool {
         if self.photo_viewer.open {
-            if self.photo_viewer.selectable {
-                self.download_options.apply_viewer_photo_selection(
-                    self.photo_viewer.selected_indexes.clone(),
-                    self.photo_viewer.current_index,
-                );
+            if !self.photo_viewer.is_closing() {
+                if self.photo_viewer.selectable {
+                    self.download_options.apply_viewer_photo_selection(
+                        self.photo_viewer.selected_indexes.clone(),
+                        self.photo_viewer.current_index,
+                    );
+                }
+                self.photo_viewer.begin_close();
+                self.ctx.request_repaint();
             }
-            self.photo_viewer.close();
-            self.memory_trim_requested = true;
             return true;
         }
         #[cfg(target_os = "android")]
@@ -1936,6 +1948,7 @@ impl SimpanApp {
         }
         if self.download_options.open {
             self.download_options.close();
+            self.photo_viewer.clear_prewarm();
             return true;
         }
         if self.settings_modal.open {
@@ -1999,6 +2012,7 @@ impl SimpanApp {
         // Jangan pernah menghapus RAW_IMAGE_CACHE saat modal Opsi Unduhan atau penampil
         // foto sedang terbuka agar klik foto langsung tampil HD jernih pada frame pertama.
         if !browsing_media {
+            self.photo_viewer.clear_prewarm();
             release_idle_thumbnail_pool();
         }
         self.hydration_channels.clear();
@@ -2077,6 +2091,7 @@ impl SimpanApp {
         }
         self.drain_events();
         self.thumbnails.poll(ctx);
+        self.photo_viewer.poll_prewarm(ctx);
         self.poll_clipboard_if_enabled();
 
         if let Some((candidate_url, is_playlist, since)) = self.prefetch_debounce_candidate.clone()
@@ -2582,8 +2597,11 @@ impl SimpanApp {
                 title,
                 items,
                 start_index,
+                origin_rect,
             } => {
-                self.photo_viewer.open_gallery(title, items, start_index);
+                self.photo_viewer
+                    .open_gallery(title, items, start_index, origin_rect);
+                ctx.request_repaint();
             }
             DownloadRowAction::RevealInFolder {
                 output_path,
@@ -2622,6 +2640,7 @@ impl SimpanApp {
             DownloadOptionsAction::None => {}
             DownloadOptionsAction::Close => {
                 self.download_options.close();
+                self.photo_viewer.clear_prewarm();
                 self.memory_trim_requested = true;
             }
             DownloadOptionsAction::WatchInBrowser(url) => {
@@ -2640,6 +2659,7 @@ impl SimpanApp {
                 items,
                 start_index,
                 selected_indexes,
+                origin_rect,
             } => {
                 if items.len() > 1 {
                     self.photo_viewer.open_gallery_selectable(
@@ -2647,10 +2667,13 @@ impl SimpanApp {
                         items,
                         start_index,
                         selected_indexes,
+                        origin_rect,
                     );
                 } else {
-                    self.photo_viewer.open_gallery(title, items, start_index);
+                    self.photo_viewer
+                        .open_gallery(title, items, start_index, origin_rect);
                 }
+                ctx.request_repaint();
             }
             DownloadOptionsAction::LoadFullPlaylist => self.load_playlist_from_modal(),
             DownloadOptionsAction::SelectSingle(choice) => self.enqueue_single_choice(*choice),
@@ -2666,6 +2689,20 @@ impl SimpanApp {
                 concurrency,
             } => {
                 self.enqueue_playlist_entries(entries, preset, concurrency);
+            }
+        }
+
+        // Bila modal Opsi Unduhan sedang menampilkan pratinjau slide foto lain (mis. klik baris
+        // Foto 7/25), panaskan tekstur HD-nya di latar belakang agar klik thumbnail selalu 0 ms.
+        if self.download_options.open && !self.photo_viewer.open {
+            if let Some(active_url) = self.download_options.active_photo_preview_url() {
+                let url_owned = active_url.to_string();
+                self.photo_viewer.prewarm_urls(
+                    &[url_owned.as_str()],
+                    self.settings.proxy_url.as_deref(),
+                    self.runtime.handle(),
+                    ctx,
+                );
             }
         }
 

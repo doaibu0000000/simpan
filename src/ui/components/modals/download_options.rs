@@ -70,6 +70,7 @@ pub enum DownloadOptionsAction {
         items: Vec<GalleryPhotoItem>,
         start_index: usize,
         selected_indexes: HashSet<usize>,
+        origin_rect: Option<Rect>,
     },
     LoadFullPlaylist,
     SelectSingle(Box<SingleFormatChoice>),
@@ -496,6 +497,12 @@ impl DownloadOptionsState {
                 mode: FastDownloadMode::PhotoAlbum { items: album_items },
             }),
         })
+    }
+
+    /// Mengembalikan URL foto slide yang sedang aktif dipratinjau di modal (untuk pra-dekode HD).
+    pub fn active_photo_preview_url(&self) -> Option<&str> {
+        let idx = self.preview_photo_index.unwrap_or(0);
+        self.resolve_photo_slide_url(idx)
     }
 
     fn resolve_photo_slide_url(&self, idx: usize) -> Option<&str> {
@@ -952,6 +959,7 @@ pub fn show_download_options_modal(
                                     } else {
                                         HashSet::from([0])
                                     },
+                                    origin_rect: Some(thumb_rect),
                                 };
                             }
                         }
