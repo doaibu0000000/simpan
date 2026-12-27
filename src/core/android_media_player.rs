@@ -506,9 +506,10 @@ pub struct NativeMediaPlayer {
 
 #[cfg(not(target_os = "android"))]
 impl NativeMediaPlayer {
-    pub fn open(
+    pub fn open_with_mode(
         _source_uri: String,
         _fallback_duration_secs: Option<u64>,
+        _start_paused: bool,
         _ctx: egui::Context,
     ) -> Self {
         Self {
@@ -517,6 +518,14 @@ impl NativeMediaPlayer {
                 ..Default::default()
             },
         }
+    }
+
+    pub fn open(
+        source_uri: String,
+        fallback_duration_secs: Option<u64>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self::open_with_mode(source_uri, fallback_duration_secs, false, ctx)
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -902,12 +911,25 @@ mod android_imp {
 
     impl NativeMediaPlayer {
         pub fn open(source_uri: String, fallback_duration_secs: Option<u64>, ctx: Context) -> Self {
+            Self::open_with_mode(source_uri, fallback_duration_secs, false, ctx)
+        }
+
+        pub fn open_with_mode(
+            source_uri: String,
+            fallback_duration_secs: Option<u64>,
+            start_paused: bool,
+            ctx: Context,
+        ) -> Self {
             let fallback_us = fallback_duration_secs
                 .map(|s| s.saturating_mul(1_000_000) as i64)
                 .unwrap_or(0);
+            let mut clock = PlaybackClock::new(fallback_us);
+            if start_paused {
+                clock.playing = false;
+            }
             let shared = Arc::new(PlayerShared {
                 state: Mutex::new(SharedState {
-                    clock: PlaybackClock::new(fallback_us),
+                    clock,
                     muted: false,
                     looping: false,
                     ready: false,
@@ -1921,10 +1943,17 @@ mod android_imp {
         let mut base_head_frames: u32 = 0;
         let mut pcm_scratch: Vec<u8> = Vec::with_capacity(16_384);
 
-        if let Some(ref tr) = audio_track {
-            tr.play();
-            track_playing = true;
-            base_head_frames = tr.playback_head_frames();
+        let initially_playing = shared
+            .state
+            .lock()
+            .map(|st| st.clock.playing)
+            .unwrap_or(false);
+        if initially_playing {
+            if let Some(ref tr) = audio_track {
+                tr.play();
+                track_playing = true;
+                base_head_frames = tr.playback_head_frames();
+            }
         }
 
         while !shared.stop.load(Ordering::Acquire) {
