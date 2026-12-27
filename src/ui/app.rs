@@ -52,6 +52,9 @@ use crate::ui::components::modals::download_options::{
 use crate::ui::components::modals::history::{
     show_history_modal, HistoryAction, HistoryModalState,
 };
+use crate::ui::components::modals::photo_viewer::{
+    show_photo_viewer_modal, PhotoViewerAction, PhotoViewerState,
+};
 use crate::ui::components::modals::platforms::{show_platforms_modal, PlatformsAction};
 use crate::ui::components::modals::settings::{
     show_settings_modal, SettingsAction, SettingsModalState,
@@ -244,6 +247,7 @@ pub struct SimpanApp {
 
     // State modal & toast
     download_options: DownloadOptionsState,
+    photo_viewer: PhotoViewerState,
     history_modal: HistoryModalState,
     toolbar_rect: Option<egui::Rect>,
     history_button_rect: Option<egui::Rect>,
@@ -336,6 +340,7 @@ impl SimpanApp {
             #[cfg(target_os = "android")]
             android_ui_state: crate::ui::android_ui::AndroidVisualState::default(),
             download_options: DownloadOptionsState::default(),
+            photo_viewer: PhotoViewerState::default(),
             history_modal: HistoryModalState::default(),
             toolbar_rect: None,
             history_button_rect: None,
@@ -1885,6 +1890,11 @@ impl SimpanApp {
     /// Menutup satu lapisan menu atau Bottom Sheet aktif teratas saat tombol Back Android ditekan.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn dismiss_active_android_overlay(&mut self) -> bool {
+        if self.photo_viewer.open {
+            self.photo_viewer.close();
+            self.memory_trim_requested = true;
+            return true;
+        }
         #[cfg(target_os = "android")]
         if self.android_ui_state.dismiss_top_menu() {
             return true;
@@ -1967,7 +1977,11 @@ impl SimpanApp {
         if self.playlist_prefetch_cache.is_empty() {
             self.playlist_prefetch_cache.shrink_to_fit();
         }
-        if self.tasks.is_empty() && !self.download_options.open && !self.history_modal.open {
+        if self.tasks.is_empty()
+            && !self.download_options.open
+            && !self.photo_viewer.open
+            && !self.history_modal.open
+        {
             self.thumbnails.retain_urls(&HashSet::new())
         } else {
             let mut keep = HashSet::new();
@@ -2526,6 +2540,13 @@ impl SimpanApp {
                         .push(ToastTone::Error, "Gagal membuka berkas", Some(msg), None);
                 }
             }
+            DownloadRowAction::OpenGallery {
+                title,
+                items,
+                start_index,
+            } => {
+                self.photo_viewer.open_gallery(title, items, start_index);
+            }
             DownloadRowAction::RevealInFolder {
                 output_path,
                 fallback_dir,
@@ -2575,6 +2596,13 @@ impl SimpanApp {
                     self.toasts
                         .push(ToastTone::Error, "Gagal membuka browser", Some(err), None);
                 }
+            }
+            DownloadOptionsAction::PreviewPhotos {
+                title,
+                items,
+                start_index,
+            } => {
+                self.photo_viewer.open_gallery(title, items, start_index);
             }
             DownloadOptionsAction::LoadFullPlaylist => self.load_playlist_from_modal(),
             DownloadOptionsAction::SelectSingle(choice) => self.enqueue_single_choice(*choice),
@@ -2727,6 +2755,26 @@ impl SimpanApp {
                         self.toasts
                             .push(ToastTone::Error, "Gagal membuka folder", Some(msg), None);
                     }
+                }
+            }
+        }
+
+        // 6. Penampil galeri foto layar penuh (lapisan teratas di atas modal & toast)
+        match show_photo_viewer_modal(
+            ctx,
+            &mut self.photo_viewer,
+            &self.thumbnails,
+            self.settings.proxy_url.as_deref(),
+            self.runtime.handle(),
+        ) {
+            PhotoViewerAction::None => {}
+            PhotoViewerAction::Closed => {
+                self.memory_trim_requested = true;
+            }
+            PhotoViewerAction::OpenExternal(path) => {
+                if let Err(msg) = open_downloaded_file(&path) {
+                    self.toasts
+                        .push(ToastTone::Error, "Gagal membuka di Galeri", Some(msg), None);
                 }
             }
         }

@@ -37,7 +37,7 @@ use crate::core::filesystem::{
 };
 use crate::core::models::{
     DependencyStatus, DownloadQualityPreset, DownloadRequest, DownloadTask, FormatOption,
-    MediaInfo, MediaKind, Platform, SubtitleDownloadMode,
+    GalleryPhotoItem, MediaInfo, MediaKind, Platform, SubtitleDownloadMode,
 };
 use crate::core::platform::{
     detect_platform_url, parse_batch_urls, parse_supported_url, ParsedPlatformUrl,
@@ -667,6 +667,48 @@ pub fn prepare_enqueue_spec_with_settings(
         subtitle_lang: payload.subtitle_lang.clone(),
     };
 
+    let gallery_items = match options.direct_plan.as_ref().map(|p| &p.mode) {
+        Some(crate::core::engine::fast_download::FastDownloadMode::PhotoAlbum { items }) => items
+            .iter()
+            .map(|item| GalleryPhotoItem {
+                local_path: None,
+                remote_url: Some(item.stream.url.clone()),
+            })
+            .collect(),
+        Some(crate::core::engine::fast_download::FastDownloadMode::SingleStream {
+            stream,
+            output_ext,
+        }) if matches!(
+            output_ext.trim().to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp"
+        ) =>
+        {
+            vec![GalleryPhotoItem {
+                local_path: None,
+                remote_url: Some(stream.url.clone()),
+            }]
+        }
+        _ if payload.file_ext.as_deref().is_some_and(|ext| {
+            matches!(
+                ext.trim().to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
+            )
+        }) =>
+        {
+            payload
+                .thumbnail_url
+                .clone()
+                .map(|url| {
+                    vec![GalleryPhotoItem {
+                        local_path: None,
+                        remote_url: Some(url),
+                    }]
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+
     Ok(EnqueueTaskSpec {
         request,
         options,
@@ -675,6 +717,7 @@ pub fn prepare_enqueue_spec_with_settings(
         duration_seconds: payload.duration_seconds,
         file_ext: payload.file_ext.clone(),
         format_display: payload.format_display.clone(),
+        gallery_items,
     })
 }
 

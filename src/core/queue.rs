@@ -20,7 +20,7 @@ use crate::core::engine::youtube_fast::fetch_youtube_metadata_fast;
 use crate::core::engine::EngineError;
 use crate::core::models::{
     DownloadProgress, DownloadQualityPreset, DownloadRequest, DownloadStatus, DownloadTask,
-    Platform, SubtitleDownloadMode,
+    GalleryPhotoItem, Platform, SubtitleDownloadMode,
 };
 use crate::core::platform::detect_platform_url;
 
@@ -120,6 +120,7 @@ pub struct EnqueueTaskSpec {
     pub duration_seconds: Option<u64>,
     pub file_ext: Option<String>,
     pub format_display: Option<String>,
+    pub gallery_items: Vec<GalleryPhotoItem>,
 }
 
 /// Ringkasan state antrean yang aman diserialisasi ke frontend React.
@@ -415,6 +416,11 @@ impl DownloadEventSink for QueueBridgeSink {
                     record.task.status = event.status;
                     if let Some(path) = event.output_path.as_ref() {
                         record.task.output_path = Some(path.clone());
+                        if record.task.gallery_items.len() == 1
+                            && record.task.gallery_items[0].local_path.is_none()
+                        {
+                            record.task.gallery_items[0].local_path = Some(path.clone());
+                        }
                     }
                     if event.status == DownloadStatus::Failed || event.error_message.is_some() {
                         record.task.error_message = event.error_message.clone();
@@ -453,6 +459,31 @@ impl DownloadEventSink for QueueBridgeSink {
         if let Some(snapshot) = snapshot_to_emit {
             self.downstream.on_status(event);
             self.downstream.on_queue_updated(snapshot);
+        }
+    }
+
+    fn on_album_saved(&self, task_id: &str, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = inner.find_record_mut(task_id) {
+            if record.generation == self.generation {
+                for (idx, path) in paths.into_iter().enumerate() {
+                    if let Some(slot) = record.task.gallery_items.get_mut(idx) {
+                        slot.local_path = Some(path);
+                    } else {
+                        record.task.gallery_items.push(GalleryPhotoItem {
+                            local_path: Some(path),
+                            remote_url: None,
+                        });
+                    }
+                }
+                record.task.updated_at_epoch_ms = now_epoch_ms();
+            }
         }
     }
 }
@@ -580,6 +611,7 @@ impl DownloadQueueManager {
             duration_seconds: spec.duration_seconds,
             file_ext: spec.file_ext,
             format_display: spec.format_display,
+            gallery_items: spec.gallery_items,
             status: DownloadStatus::Queued,
             progress: None,
             output_path: None,
@@ -1322,6 +1354,7 @@ mod tests {
             duration_seconds: None,
             file_ext: None,
             format_display: None,
+            gallery_items: Vec::new(),
         }
     }
 

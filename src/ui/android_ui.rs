@@ -26,7 +26,7 @@ use flate2::read::ZlibDecoder;
 use crate::core::engine::audio::is_audio_preset;
 use crate::core::formatters::{format_bytes, format_duration, format_percent, format_speed};
 use crate::core::models::{
-    DownloadQualityPreset, DownloadStatus, DownloadTask, MediaKind, Platform,
+    DownloadQualityPreset, DownloadStatus, DownloadTask, GalleryPhotoItem, MediaKind, Platform,
 };
 use crate::core::platform::ParsedPlatformUrl;
 use crate::ui::components::download_list::DownloadRowAction;
@@ -2449,9 +2449,31 @@ fn show_android_download_card(
                     }
                 }
 
-                if is_completed {
-                    if let Some(path) = task.output_path.as_ref() {
-                        if thumb_resp.clicked() {
+                let is_gallery_photo_card = is_photo_task || !task.gallery_items.is_empty();
+                let make_gallery_action = || {
+                    let mut items = task.gallery_items.clone();
+                    if items.is_empty()
+                        && (task.output_path.is_some() || task.thumbnail_url.is_some())
+                    {
+                        items.push(GalleryPhotoItem {
+                            local_path: task.output_path.clone(),
+                            remote_url: task.thumbnail_url.clone(),
+                        });
+                    }
+                    (!items.is_empty()).then(|| DownloadRowAction::OpenGallery {
+                        title: title.to_string(),
+                        items,
+                        start_index: 0,
+                    })
+                };
+
+                if thumb_resp.clicked() {
+                    if is_gallery_photo_card {
+                        if let Some(open_gal) = make_gallery_action() {
+                            action = open_gal;
+                        }
+                    } else if is_completed {
+                        if let Some(path) = task.output_path.as_ref() {
                             action = DownloadRowAction::OpenFile(path.clone());
                         }
                     }
@@ -2567,13 +2589,16 @@ fn show_android_download_card(
 
                                 // Putar / Selesai / Lanjutkan / Spinner aktif (44x44 dp)
                                 if is_completed {
-                                    let can_open = task.output_path.is_some();
+                                    let can_open =
+                                        task.output_path.is_some() || is_gallery_photo_card;
                                     if android_tinted_action_button(
                                         ui,
                                         IconKind::CheckCircle,
                                         colors.success,
                                         colors.success_soft,
-                                        if can_open {
+                                        if is_gallery_photo_card {
+                                            "Selesai · Ketuk untuk melihat foto"
+                                        } else if can_open {
                                             "Selesai · Ketuk untuk memutar"
                                         } else {
                                             "Selesai diunduh"
@@ -2582,7 +2607,11 @@ fn show_android_download_card(
                                     )
                                     .clicked()
                                     {
-                                        if let Some(path) = task.output_path.as_ref() {
+                                        if is_gallery_photo_card {
+                                            if let Some(open_gal) = make_gallery_action() {
+                                                action = open_gal;
+                                            }
+                                        } else if let Some(path) = task.output_path.as_ref() {
                                             action = DownloadRowAction::OpenFile(path.clone());
                                         }
                                     }

@@ -178,6 +178,7 @@ fn sample_spec(url: &str, platform: Platform, output_dir: &str, title: &str) -> 
         duration_seconds: None,
         file_ext: None,
         format_display: None,
+        gallery_items: Vec::new(),
     }
 }
 

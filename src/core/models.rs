@@ -162,6 +162,16 @@ pub struct DownloadRequest {
     pub subtitle_lang: Option<String>,
 }
 
+/// Referensi satu foto pada kartu tunggal atau album foto untuk penampil galeri dalam aplikasi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryPhotoItem {
+    #[serde(default)]
+    pub local_path: Option<String>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadTask {
@@ -175,6 +185,8 @@ pub struct DownloadTask {
     pub file_ext: Option<String>,
     #[serde(default)]
     pub format_display: Option<String>,
+    #[serde(default)]
+    pub gallery_items: Vec<GalleryPhotoItem>,
     pub status: DownloadStatus,
     pub progress: Option<DownloadProgress>,
     pub output_path: Option<String>,
@@ -233,6 +245,7 @@ mod tests {
             duration_seconds: Some(60),
             file_ext: Some("mp4".to_string()),
             format_display: Some("1920x1080".to_string()),
+            gallery_items: Vec::new(),
             status: DownloadStatus::Queued,
             progress: None,
             output_path: None,

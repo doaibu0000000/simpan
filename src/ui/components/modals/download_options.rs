@@ -26,7 +26,9 @@ use crate::core::engine::playlist::{PlaylistEntry, PlaylistInfo};
 #[cfg(not(target_os = "android"))]
 use crate::core::formatters::format_subtitle_mode_label;
 use crate::core::formatters::{format_bytes, format_duration};
-use crate::core::models::{DownloadQualityPreset, MediaInfo, Platform, SubtitleDownloadMode};
+use crate::core::models::{
+    DownloadQualityPreset, GalleryPhotoItem, MediaInfo, Platform, SubtitleDownloadMode,
+};
 use crate::core::platform::ParsedPlatformUrl;
 #[cfg(target_os = "android")]
 use crate::ui::android_ui::{
@@ -63,6 +65,11 @@ pub enum DownloadOptionsAction {
     None,
     Close,
     WatchInBrowser(String),
+    PreviewPhotos {
+        title: String,
+        items: Vec<GalleryPhotoItem>,
+        start_index: usize,
+    },
     LoadFullPlaylist,
     SelectSingle(Box<SingleFormatChoice>),
     SelectMultiple(Vec<SingleFormatChoice>),
@@ -883,10 +890,40 @@ pub fn show_download_options_modal(
                             prefer_portrait,
                             false,
                         );
-                        let (thumb_rect, _) =
-                            ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::hover());
+                        let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
+                            vec2(thumb_w, thumb_h),
+                            if is_photo_only_media {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
                         ui.painter()
                             .rect_filled(thumb_rect, CornerRadius::same(10), group_bg);
+
+                        if is_photo_only_media && thumb_resp.clicked() {
+                            let items: Vec<GalleryPhotoItem> = (0..state.catalog.videos.len())
+                                .filter_map(|idx| state.resolve_photo_slide_url(idx))
+                                .map(|url| GalleryPhotoItem {
+                                    local_path: None,
+                                    remote_url: Some(url.to_string()),
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                let start_index =
+                                    state.preview_photo_index.unwrap_or(0).min(items.len() - 1);
+                                let preview_title = state
+                                    .media
+                                    .as_ref()
+                                    .map(|m| m.title.clone())
+                                    .unwrap_or_else(|| "Foto".to_string());
+                                action = DownloadOptionsAction::PreviewPhotos {
+                                    title: preview_title,
+                                    items,
+                                    start_index,
+                                };
+                            }
+                        }
 
                         if let Some((tex_id, tex_size)) = loaded_tex {
                             let uv = cover_uv_rect(tex_size, thumb_w, thumb_h);

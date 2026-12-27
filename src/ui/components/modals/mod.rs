@@ -5,5 +5,6 @@ pub mod batch;
 pub mod dependency_guide;
 pub mod download_options;
 pub mod history;
+pub mod photo_viewer;
 pub mod platforms;
 pub mod settings;

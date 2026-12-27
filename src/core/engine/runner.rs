@@ -112,6 +112,9 @@ pub struct DownloadExecutionOutcome {
 pub trait DownloadEventSink: Send + Sync {
     fn on_progress(&self, progress: DownloadProgress);
     fn on_status(&self, event: DownloadStatusEvent);
+    /// Dipanggil saat seluruh berkas dalam album foto selesai disimpan agar setiap slide
+    /// langsung menyimpan URI/path lokalnya untuk penampil galeri dalam aplikasi.
+    fn on_album_saved(&self, _task_id: &str, _paths: Vec<String>) {}
 }
 
 /// Menghasilkan ID tugas unik berbasis timestamp epoch + counter atomik.

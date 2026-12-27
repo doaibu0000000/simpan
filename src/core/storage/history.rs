@@ -733,6 +733,7 @@ mod tests {
             duration_seconds: Some(212),
             file_ext: Some("mp4".to_string()),
             format_display: Some("1280x720".to_string()),
+            gallery_items: Vec::new(),
             status: DownloadStatus::Completed,
             progress: Some(DownloadProgress {
                 task_id: "task-123".to_string(),
@@ -861,6 +862,7 @@ mod tests {
             duration_seconds: None,
             file_ext: None,
             format_display: None,
+            gallery_items: Vec::new(),
             status: DownloadStatus::Completed,
             progress: Some(DownloadProgress {
                 task_id: "task-fallback-1".to_string(),

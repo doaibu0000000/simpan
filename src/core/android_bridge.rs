@@ -1052,6 +1052,115 @@ mod imp {
         result
     }
 
+    /// Membaca byte berkas gambar/media secara langsung dari URI `content://` MediaStore
+    /// menggunakan `ContentResolver.openInputStream` agar penampil galeri dalam aplikasi
+    /// membuka foto hasil unduhan secara instan 100% offline.
+    pub fn android_read_uri_bytes(uri_str: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let rt = ANDROID_RUNTIME
+            .get()
+            .ok_or_else(|| "Runtime Android belum siap.".to_string())?;
+        let mut env = rt
+            .vm
+            .attach_current_thread()
+            .map_err(|e| format!("JNI attach gagal: {e}"))?;
+
+        let resolver = env
+            .call_method(
+                rt.activity.as_obj(),
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("getContentResolver gagal: {e}")
+            })?;
+        if resolver.is_null() {
+            return Err("ContentResolver kosong.".to_string());
+        }
+
+        let j_uri_str = env.new_string(uri_str).map_err(|e| format!("JNI: {e}"))?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&j_uri_str)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("Uri.parse gagal: {e}")
+            })?;
+        if uri.is_null() {
+            return Err("URI tidak valid.".to_string());
+        }
+
+        let input = env
+            .call_method(
+                &resolver,
+                "openInputStream",
+                "(Landroid/net/Uri;)Ljava/io/InputStream;",
+                &[JValue::Object(&uri)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("openInputStream gagal: {e}")
+            })?;
+        if input.is_null() {
+            return Err("Berkas lokal tidak dapat dibuka.".to_string());
+        }
+
+        let chunk_len = 65_536usize;
+        let jbuf = env
+            .new_byte_array(chunk_len as i32)
+            .map_err(|e| format!("new_byte_array gagal: {e}"))?;
+        let mut i8_buf = vec![0i8; chunk_len];
+        let mut out = Vec::new();
+        let mut read_err: Option<String> = None;
+
+        loop {
+            let n = match env
+                .call_method(&input, "read", "([B)I", &[JValue::Object(&jbuf)])
+                .and_then(|v| v.i())
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    clear_exc(&mut env);
+                    read_err = Some(format!("InputStream.read gagal: {e}"));
+                    break;
+                }
+            };
+            if n <= 0 {
+                break;
+            }
+            let count = (n as usize).min(chunk_len);
+            if out.len().saturating_add(count) > max_bytes {
+                read_err = Some("Ukuran berkas gambar melebihi batas aman.".to_string());
+                break;
+            }
+            if let Err(e) = env.get_byte_array_region(&jbuf, 0, &mut i8_buf[..count]) {
+                clear_exc(&mut env);
+                read_err = Some(format!("get_byte_array_region gagal: {e}"));
+                break;
+            }
+            out.extend(i8_buf[..count].iter().map(|&b| b as u8));
+        }
+
+        let _ = env.call_method(&input, "close", "()V", &[]);
+        clear_exc(&mut env);
+
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        if out.is_empty() {
+            return Err("Berkas gambar kosong.".to_string());
+        }
+        Ok(out)
+    }
+
     /// Memindahkan aplikasi ke latar belakang secara aman saat tombol Back ditekan di layar depan
     /// yang sudah bersih (unduhan aktif tetap berjalan tanpa menutup paksa atau crash).
     pub fn android_move_task_to_back() -> bool {

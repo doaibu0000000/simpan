@@ -17,7 +17,7 @@ use crate::core::engine::audio::is_audio_preset;
 use crate::core::formatters::{
     format_bytes, format_duration, format_eta, format_percent, format_speed,
 };
-use crate::core::models::{DownloadQualityPreset, DownloadStatus, DownloadTask};
+use crate::core::models::{DownloadQualityPreset, DownloadStatus, DownloadTask, GalleryPhotoItem};
 use crate::ui::icons::{colored_icon_button, paint_icon, paint_refresh_icon, IconKind};
 use crate::ui::theme::{card_frame, SimpanPalette, ThemeMode};
 use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
@@ -31,6 +31,11 @@ pub enum DownloadRowAction {
     ExtractAgain(String),
     Remove(String),
     OpenFile(String),
+    OpenGallery {
+        title: String,
+        items: Vec<GalleryPhotoItem>,
+        start_index: usize,
+    },
     RevealInFolder {
         output_path: Option<String>,
         fallback_dir: String,
@@ -780,6 +785,7 @@ mod tests {
             duration_seconds: Some(60),
             file_ext: file_ext.map(ToString::to_string),
             format_display: format_display.map(ToString::to_string),
+            gallery_items: Vec::new(),
             status: DownloadStatus::Completed,
             progress: None,
             output_path: Some("C:/Downloads/video.mp4".to_string()),

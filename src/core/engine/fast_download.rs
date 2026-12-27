@@ -975,7 +975,13 @@ pub async fn run_fast_download(
             progress_done.store(true, Ordering::Relaxed);
             first_byte_wake.notify_waiters();
             let _ = progress_ticker.await;
-            res
+            match res {
+                Ok((first_target, all_targets, total_size)) => {
+                    sink.on_album_saved(task_id, all_targets);
+                    Ok((first_target, total_size))
+                }
+                Err(err) => Err(err),
+            }
         }
     };
 
@@ -1050,7 +1056,7 @@ async fn download_photo_album_parallel(
     rate_limiter: Option<Arc<SharedRateLimiter>>,
     first_byte_notified: Arc<AtomicBool>,
     first_byte_wake: Arc<Notify>,
-) -> Result<(String, u64), FastDownloadError> {
+) -> Result<(String, Vec<String>, u64), FastDownloadError> {
     if items.is_empty() {
         return Err(FastDownloadError::FallbackToYtDlp(
             "Daftar foto album kosong.".to_string(),
@@ -1171,11 +1177,13 @@ async fn download_photo_album_parallel(
             .lock()
             .map_err(|_| FastDownloadError::FallbackToYtDlp("Kunci hasil album rusak.".into()))?;
         let mut first_target: Option<String> = None;
+        let mut all_targets: Vec<String> = Vec::with_capacity(total_items);
         let mut total_size: u64 = 0;
         for entry in collected.iter().flatten() {
             if first_target.is_none() {
                 first_target = Some(entry.0.clone());
             }
+            all_targets.push(entry.0.clone());
             total_size = total_size.saturating_add(entry.1);
         }
 
@@ -1184,7 +1192,7 @@ async fn download_photo_album_parallel(
                 "Tidak ada foto album yang berhasil disimpan.".into(),
             )
         })?;
-        Ok((target, total_size))
+        Ok((target, all_targets, total_size))
     })
     .await
     .map_err(|e| FastDownloadError::FallbackToYtDlp(format!("Worker album gagal: {e}")))?
