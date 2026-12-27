@@ -1415,7 +1415,21 @@ pub fn show_photo_viewer_modal(
                     }
                     ctx.request_repaint();
                 } else {
-                    let wheel_zoom = ctx.input(|i| i.zoom_delta());
+                    let wheel_zoom = ctx.input(|i| {
+                        let z = i.zoom_delta();
+                        if (z - 1.0).abs() > 0.001 {
+                            z
+                        } else if !cfg!(target_os = "android") {
+                            let sy = i.smooth_scroll_delta.y;
+                            if sy.abs() > 0.1 {
+                                (1.0 + sy * 0.0025).clamp(0.75, 1.35)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        }
+                    });
                     if (wheel_zoom - 1.0).abs() > 0.001 {
                         let focal = ctx
                             .input(|i| i.pointer.hover_pos())
@@ -1435,6 +1449,14 @@ pub fn show_photo_viewer_modal(
                         state.target_zoom = None;
                         state.target_pan = None;
                         state.pan_vel = Vec2::ZERO;
+                        ctx.request_repaint();
+                    }
+                    if !cfg!(target_os = "android")
+                        && state.zoom > 1.02
+                        && ctx.input(|i| i.key_pressed(Key::Num0) || i.key_pressed(Key::R))
+                    {
+                        state.target_zoom = Some(ZOOM_MIN);
+                        state.target_pan = Some(Vec2::ZERO);
                         ctx.request_repaint();
                     }
                 }

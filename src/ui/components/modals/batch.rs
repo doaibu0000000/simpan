@@ -1,28 +1,19 @@
 //! Modal Unduh Massal (Multi-URL) dengan validasi langsung, deduplikasi otomatis,
 //! dukungan baris komentar `#`, dan pemilihan preset kualitas.
 
-#[cfg(target_os = "android")]
 use egui::{
-    pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin,
-    Order, Rect, Sense, Stroke, StrokeKind,
+    pos2, vec2, Align, Area, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Layout,
+    Margin, Order, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit,
 };
-#[cfg(not(target_os = "android"))]
-use egui::{ComboBox, Modal, ScrollArea};
-use egui::{Context, Id, RichText, TextEdit};
 
 use crate::core::models::DownloadQualityPreset;
 use crate::core::platform::parse_batch_urls;
-#[cfg(target_os = "android")]
 use crate::ui::android_ui::{
     android_safe_bottom, android_smooth_scroll_horizontal, android_smooth_scroll_vertical,
+    modern_dialog_layout,
 };
 use crate::ui::components::modals::download_options::MultiPresetKey;
-#[cfg(not(target_os = "android"))]
-use crate::ui::icons::{icon_button, primary_action_button, secondary_button, IconKind};
-#[cfg(target_os = "android")]
 use crate::ui::icons::{paint_icon, IconKind};
-#[cfg(not(target_os = "android"))]
-use crate::ui::theme::modal_frame;
 use crate::ui::theme::SimpanPalette;
 
 /// Aksi hasil interaksi di modal Unduh Massal.
@@ -63,7 +54,6 @@ impl BatchModalState {
     }
 }
 
-#[cfg(target_os = "android")]
 const ANDROID_BATCH_PRESET_CHIPS: [(MultiPresetKey, &str); 6] = [
     (MultiPresetKey::Best, "Terbaik"),
     (MultiPresetKey::P1080, "1080p"),
@@ -73,8 +63,7 @@ const ANDROID_BATCH_PRESET_CHIPS: [(MultiPresetKey, &str); 6] = [
     (MultiPresetKey::AudioM4a, "M4A"),
 ];
 
-/// Merender Bottom Sheet Unduh Massal modern khusus Android (tanpa dropdown jadul, chip kualitas 1-ketuk).
-#[cfg(target_os = "android")]
+/// Merender dialog Unduh Massal modern terpadu (Bottom Sheet di Android, Dialog Tengah di Desktop).
 pub fn show_batch_modal(
     ctx: &Context,
     _palette: &SimpanPalette,
@@ -121,40 +110,38 @@ pub fn show_batch_modal(
         action = BatchAction::Close;
     }
 
-    let sheet_w = screen.width().clamp(300.0, 520.0);
-    let inner_w = (sheet_w - 32.0).max(268.0);
-    let sheet_corners = CornerRadius {
-        nw: 26,
-        ne: 26,
-        sw: 0,
-        se: 0,
-    };
+    let layout = modern_dialog_layout(screen, safe_bottom, 540.0);
+    let inner_w = layout.inner_width;
+    let pad_h = if cfg!(target_os = "android") { 16 } else { 20 };
 
     Area::new(Id::new("simpan_batch_sheet"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
+        .anchor(layout.anchor, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(sheet_bg)
                 .stroke(Stroke::new(1.0_f32, sheet_rim))
-                .corner_radius(sheet_corners)
+                .corner_radius(layout.corners)
+                .shadow(layout.shadow)
                 .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 10,
+                    left: pad_h,
+                    right: pad_h,
+                    top: layout.top_margin,
                     bottom: 0,
                 })
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
-                        CornerRadius::same(2),
-                        Color32::from_rgb(0x52, 0x5A, 0x6C),
-                    );
-                    ui.add_space(10.0);
+                    if layout.show_grab_handle {
+                        let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x52, 0x5A, 0x6C),
+                        );
+                        ui.add_space(10.0);
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -372,152 +359,9 @@ pub fn show_batch_modal(
                         }
                     });
 
-                    ui.add_space((safe_bottom + 14.0).max(20.0));
+                    ui.add_space(layout.bottom_pad);
                 });
         });
-
-    action
-}
-
-/// Merender modal Unduh Massal (Multi-URL) untuk Desktop.
-#[cfg(not(target_os = "android"))]
-pub fn show_batch_modal(
-    ctx: &Context,
-    palette: &SimpanPalette,
-    state: &mut BatchModalState,
-) -> BatchAction {
-    if !state.open {
-        return BatchAction::None;
-    }
-
-    let mut action = BatchAction::None;
-    let report = parse_batch_urls(&state.raw_text);
-
-    let modal_resp = Modal::new(Id::new("simpan_batch_modal"))
-        .backdrop_color(palette.backdrop)
-        .frame(modal_frame(palette))
-        .show(ctx, |ui| {
-            let max_w = (ctx.content_rect().width() - 24.0).clamp(296.0, 540.0);
-            ui.set_width(max_w);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Unduh Massal (Multi-Tautan)")
-                        .size(16.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        palette,
-                        IconKind::Close,
-                        28.0,
-                        "Tutup (Esc)",
-                        false,
-                        false,
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        action = BatchAction::Close;
-                    }
-                });
-            });
-
-            ui.add_space(10.0);
-
-            ui.label(
-                RichText::new("Tempel satu tautan video publik per baris (baris diawali # diabaikan):")
-                    .size(12.5)
-                    .color(palette.text_secondary),
-            );
-            ui.add_space(4.0);
-
-            ScrollArea::vertical()
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        TextEdit::multiline(&mut state.raw_text)
-                            .code_editor()
-                            .desired_rows(7)
-                            .desired_width(ui.available_width())
-                            .hint_text(
-                                "https://www.youtube.com/watch?v=...\nhttps://www.tiktok.com/@pengguna/video/...\nhttps://www.instagram.com/reel/...",
-                            ),
-                    );
-                });
-
-            ui.add_space(6.0);
-
-            // Ringkasan status parsing live
-            let mut summary = format!("{} valid", report.valid.len());
-            if report.duplicate_count > 0 {
-                summary.push_str(&format!(" · {} duplikat dilewati", report.duplicate_count));
-            }
-            if !report.invalid.is_empty() {
-                summary.push_str(&format!(" · {} tidak didukung", report.invalid.len()));
-            }
-            let summary_color = if !report.invalid.is_empty() {
-                palette.warning
-            } else if !report.valid.is_empty() {
-                palette.success
-            } else {
-                palette.text_muted
-            };
-            ui.label(RichText::new(summary).size(12.0).color(summary_color));
-
-            ui.add_space(10.0);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Preset kualitas:")
-                        .size(13.0)
-                        .color(palette.text_secondary),
-                );
-                ComboBox::from_id_salt("batch_modal_preset")
-                    .selected_text(state.preset.label())
-                    .width(210.0)
-                    .show_ui(ui, |ui| {
-                        for opt in MultiPresetKey::ALL {
-                            ui.selectable_value(&mut state.preset, opt, opt.label());
-                        }
-                    });
-            });
-
-            ui.add_space(14.0);
-
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count = report.valid.len();
-                    if primary_action_button(
-                        ui,
-                        palette,
-                        IconKind::DownloadTray,
-                        &format!("Unduh {count} tautan"),
-                        142.0,
-                        34.0,
-                        count > 0,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        action = BatchAction::Submit {
-                            raw_text: state.raw_text.clone(),
-                            preset: state.preset.to_preset(),
-                        };
-                    }
-                    if secondary_button(ui, palette, "Batal", true).clicked() {
-                        action = BatchAction::Close;
-                    }
-                });
-            });
-        });
-
-    if modal_resp.should_close() && matches!(action, BatchAction::None) {
-        action = BatchAction::Close;
-    }
 
     action
 }

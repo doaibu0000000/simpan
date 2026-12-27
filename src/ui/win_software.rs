@@ -17,7 +17,9 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
 use crate::ui::image_decode::decode_rgba_image;
-use crate::ui::software_renderer::SoftwareRenderer;
+use crate::ui::software_renderer::{
+    collect_primitive_digests, compute_dirty_region_px, DirtyRegion, SoftwareRenderer,
+};
 use crate::ui::SimpanApp;
 
 // ---------------------------------------------------------------------------
@@ -150,6 +152,66 @@ fn present_bgra_to_hwnd(window: &Window, width: usize, height: usize, pixels: &[
     }
 }
 
+/// Menyalin hanya area kotak kotor (`[rx0, ry0, rx1, ry1]`) ke DC jendela Win32
+/// agar animasi lokal (seperti orbit 124 dp) mentransfer ~64 KB alih-alih 2,6 MB per frame.
+fn present_bgra_region_to_hwnd(
+    window: &Window,
+    width: usize,
+    height: usize,
+    pixels: &[[u8; 4]],
+    region: [i32; 4],
+) {
+    if width == 0 || height == 0 || pixels.len() < width * height {
+        return;
+    }
+    let rx0 = region[0].clamp(0, width as i32) as usize;
+    let ry0 = region[1].clamp(0, height as i32) as usize;
+    let rx1 = region[2].clamp(0, width as i32) as usize;
+    let ry1 = region[3].clamp(0, height as i32) as usize;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    let bmi = BitmapInfoHeader {
+        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        bi_width: width as i32,
+        bi_height: -(rh as i32),
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0,
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    let start_offset = ry0 * width;
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if hdc != 0 {
+            let _ = SetDIBitsToDevice(
+                hdc,
+                rx0 as i32,
+                ry0 as i32,
+                rw as u32,
+                rh as u32,
+                rx0 as i32,
+                0,
+                0,
+                rh as u32,
+                pixels.as_ptr().add(start_offset).cast(),
+                &bmi,
+                0,
+            );
+            let _ = ReleaseDC(hwnd, hdc);
+        }
+    }
+}
+
 /// Memadatkan segmen heap Windows yang sudah dibebaskan lalu mengembalikan halaman RAM
 /// sementara hasil startup/unduhan kembali ke OS agar Task Manager selalu seramping mungkin.
 fn trim_process_working_set() {
@@ -179,6 +241,9 @@ struct WindowsSoftwareHost {
     egui_state: Option<egui_winit::State>,
     app: Option<SimpanApp>,
     renderer: SoftwareRenderer,
+    last_prim_digests: Vec<(u64, [i32; 4])>,
+    last_bg_rgb: [u8; 3],
+    force_full_present: bool,
     next_repaint: Option<Instant>,
     last_dark_titlebar: Option<bool>,
     memory_trim_at: Option<Instant>,
@@ -201,6 +266,9 @@ impl WindowsSoftwareHost {
             egui_state: None,
             app: None,
             renderer: SoftwareRenderer::new(),
+            last_prim_digests: Vec::new(),
+            last_bg_rgb: [0, 0, 0],
+            force_full_present: true,
             next_repaint: None,
             last_dark_titlebar: None,
             memory_trim_at: Some(Instant::now() + Duration::from_secs(2)),
@@ -269,10 +337,57 @@ impl WindowsSoftwareHost {
 
         let w = size.width as usize;
         let h = size.height as usize;
-        self.renderer.resize(w, h);
-        self.renderer
-            .paint_primitives(&clipped_primitives, pixels_per_point, app.bg_canvas_rgb());
-        present_bgra_to_hwnd(window, w, h, &self.renderer.framebuffer);
+        let bg_rgb = app.bg_canvas_rgb();
+        let resized_fb = self.renderer.width != w || self.renderer.height != h;
+        if resized_fb {
+            self.renderer.resize(w, h);
+            self.force_full_present = true;
+            self.last_prim_digests.clear();
+        }
+
+        let cur_digests =
+            collect_primitive_digests(&clipped_primitives, pixels_per_point, w as i32, h as i32);
+        let dirty_region = if self.force_full_present
+            || self.last_prim_digests.is_empty()
+            || self.last_bg_rgb != bg_rgb
+        {
+            DirtyRegion::Full
+        } else {
+            compute_dirty_region_px(
+                &self.last_prim_digests,
+                &cur_digests,
+                &clipped_primitives,
+                &full_output.textures_delta.set,
+                pixels_per_point,
+                w as i32,
+                h as i32,
+            )
+        };
+
+        match dirty_region {
+            DirtyRegion::Full => {
+                self.renderer
+                    .paint_primitives(&clipped_primitives, pixels_per_point, bg_rgb);
+                present_bgra_to_hwnd(window, w, h, &self.renderer.framebuffer);
+            }
+            DirtyRegion::Partial(reg) => {
+                self.renderer.paint_primitives_region(
+                    &clipped_primitives,
+                    pixels_per_point,
+                    bg_rgb,
+                    reg,
+                );
+                present_bgra_region_to_hwnd(window, w, h, &self.renderer.framebuffer, reg);
+            }
+            DirtyRegion::Clean => {
+                // Framebuffer sudah mutakhir; salin ulang bila OS memicu WM_PAINT / PrintWindow.
+                present_bgra_to_hwnd(window, w, h, &self.renderer.framebuffer);
+            }
+        }
+
+        self.last_prim_digests = cur_digests;
+        self.last_bg_rgb = bg_rgb;
+        self.force_full_present = false;
 
         for id in &full_output.textures_delta.free {
             self.renderer.free_texture(*id);
@@ -306,8 +421,8 @@ impl ApplicationHandler<UserEvent> for WindowsSoftwareHost {
 
         let mut attrs = WindowAttributes::default()
             .with_title("Simpan")
-            .with_inner_size(LogicalSize::new(720.0_f64, 780.0_f64))
-            .with_min_inner_size(LogicalSize::new(560.0_f64, 520.0_f64));
+            .with_inner_size(LogicalSize::new(860.0_f64, 760.0_f64))
+            .with_min_inner_size(LogicalSize::new(640.0_f64, 540.0_f64));
 
         if let Ok((w, h, rgba)) = decode_rgba_image(self.icon_png, None) {
             if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
@@ -375,10 +490,12 @@ impl ApplicationHandler<UserEvent> for WindowsSoftwareHost {
                     if new_size.width == 0 || new_size.height == 0 {
                         trimmed_on_minimize = true;
                     } else {
+                        self.force_full_present = true;
                         needs_redraw = true;
                     }
                 }
                 WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => {
+                    self.force_full_present = true;
                     needs_redraw = true;
                 }
                 WindowEvent::RedrawRequested => {
@@ -391,6 +508,8 @@ impl ApplicationHandler<UserEvent> for WindowsSoftwareHost {
 
         if trimmed_on_minimize {
             self.renderer.release_framebuffer();
+            self.last_prim_digests.clear();
+            self.force_full_present = true;
             if let Some(app) = self.app.as_mut() {
                 let _ = app.compact_idle_caches();
             }
@@ -423,6 +542,8 @@ impl ApplicationHandler<UserEvent> for WindowsSoftwareHost {
                     } else {
                         if self.next_repaint.is_none() {
                             self.renderer.release_framebuffer();
+                            self.last_prim_digests.clear();
+                            self.force_full_present = true;
                         }
                         trim_process_working_set();
                     }

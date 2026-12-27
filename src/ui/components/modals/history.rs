@@ -4,23 +4,18 @@
 //! klik di luar atau tekan Esc).
 
 use egui::epaint::RectShape;
-#[cfg(target_os = "android")]
-use egui::Align2;
 use egui::{
     pos2, vec2, Align, Area, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Order,
     Rect, RichText, Sense, Stroke, Ui,
 };
-#[cfg(not(target_os = "android"))]
-use egui::{ScrollArea, Shadow};
 
 use crate::core::engine::audio::is_audio_preset;
 use crate::core::storage::history::{HistoryEntry, HistoryQueryResult};
-#[cfg(target_os = "android")]
-use crate::ui::android_ui::{android_safe_bottom, android_smooth_scroll_vertical};
+use crate::ui::android_ui::{
+    android_safe_bottom, android_smooth_scroll_vertical, modern_dialog_layout,
+};
 use crate::ui::icons::{colored_icon_button, paint_icon, IconKind};
 use crate::ui::theme::SimpanPalette;
-#[cfg(not(target_os = "android"))]
-use crate::ui::theme::ThemeMode;
 use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
 
 /// Aksi yang dipicu dari Flyout Riwayat Unduhan.
@@ -48,8 +43,7 @@ impl HistoryModalState {
     }
 }
 
-/// Merender Bottom Sheet Riwayat Unduhan modern khusus Android.
-#[cfg(target_os = "android")]
+/// Merender dialog Riwayat Unduhan modern terpadu (Bottom Sheet di Android, Dialog Tengah di Desktop).
 #[allow(clippy::too_many_arguments)]
 pub fn show_history_modal(
     ctx: &Context,
@@ -96,40 +90,38 @@ pub fn show_history_modal(
         action = HistoryAction::Close;
     }
 
-    let sheet_w = screen.width().clamp(300.0, 520.0);
-    let inner_w = (sheet_w - 32.0).max(268.0);
-    let sheet_corners = CornerRadius {
-        nw: 26,
-        ne: 26,
-        sw: 0,
-        se: 0,
-    };
+    let layout = modern_dialog_layout(screen, safe_bottom, 540.0);
+    let inner_w = layout.inner_width;
+    let pad_h = if cfg!(target_os = "android") { 16 } else { 20 };
 
     Area::new(Id::new("simpan_history_flyout"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
+        .anchor(layout.anchor, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(sheet_bg)
                 .stroke(Stroke::new(1.0_f32, sheet_rim))
-                .corner_radius(sheet_corners)
+                .corner_radius(layout.corners)
+                .shadow(layout.shadow)
                 .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 10,
+                    left: pad_h,
+                    right: pad_h,
+                    top: layout.top_margin,
                     bottom: 0,
                 })
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
-                        CornerRadius::same(2),
-                        Color32::from_rgb(0x52, 0x5A, 0x6C),
-                    );
-                    ui.add_space(10.0);
+                    if layout.show_grab_handle {
+                        let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x52, 0x5A, 0x6C),
+                        );
+                        ui.add_space(10.0);
+                    }
 
                     // Header: Riwayat di kiri + hapus semua & tutup bundar di kanan
                     ui.horizontal(|ui| {
@@ -234,7 +226,7 @@ pub fn show_history_modal(
                         Frame::NONE
                             .fill(group_bg)
                             .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::ZERO)
+                            .inner_margin(Margin::symmetric(0, 4))
                             .show(ui, |ui| {
                                 ui.set_width(inner_w);
                                 android_smooth_scroll_vertical(
@@ -242,7 +234,7 @@ pub fn show_history_modal(
                                     "simpan_android_history_scroll",
                                     Some(max_list_h),
                                     [false, true],
-                                    None,
+                                    Some(group_bg),
                                     |ui| {
                                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                                         let total = data.entries.len();
@@ -274,265 +266,9 @@ pub fn show_history_modal(
                             });
                     }
 
-                    ui.add_space((safe_bottom + 14.0).max(20.0));
+                    ui.add_space(layout.bottom_pad);
                 });
         });
-
-    action
-}
-
-/// Merender Flyout Riwayat Unduhan yang tertambat tepat di bawah toolbar kanan (Desktop).
-#[cfg(not(target_os = "android"))]
-#[allow(clippy::too_many_arguments)]
-pub fn show_history_modal(
-    ctx: &Context,
-    palette: &SimpanPalette,
-    state: &mut HistoryModalState,
-    data: &HistoryQueryResult,
-    toolbar_rect: Option<Rect>,
-    history_button_rect: Option<Rect>,
-    thumbnails: &mut ThumbnailCache,
-    proxy_url: Option<&str>,
-    runtime: &tokio::runtime::Handle,
-) -> HistoryAction {
-    if !state.open {
-        return HistoryAction::None;
-    }
-
-    let mut action = HistoryAction::None;
-
-    let screen = ctx.content_rect();
-    let flyout_w = if cfg!(target_os = "android") {
-        (screen.width() - 32.0).clamp(288.0, 420.0)
-    } else {
-        (screen.width() - 24.0).clamp(280.0, 396.0)
-    };
-    let anchor_right = toolbar_rect
-        .map(|r| r.right())
-        .unwrap_or(screen.right() - 16.0);
-    let anchor_top = if cfg!(target_os = "android") {
-        (screen.top() + 56.0)
-            .min(screen.center().y - 120.0)
-            .max(48.0)
-    } else {
-        toolbar_rect.map(|r| r.bottom() + 6.0).unwrap_or(72.0)
-    };
-    let flyout_x = if cfg!(target_os = "android") {
-        ((screen.width() - flyout_w) * 0.5).max(16.0)
-    } else {
-        (anchor_right - flyout_w).clamp(12.0, (screen.right() - flyout_w - 12.0).max(12.0))
-    };
-
-    let divider_color = if cfg!(target_os = "android") {
-        Color32::from_rgb(0x2A, 0x2F, 0x3A)
-    } else {
-        match palette.mode {
-            ThemeMode::Light => Color32::from_rgb(0xEE, 0xEE, 0xEE),
-            ThemeMode::Dark => palette.border,
-        }
-    };
-    let trash_color = if cfg!(target_os = "android") {
-        Color32::from_rgb(0xAE, 0xB6, 0xBE)
-    } else {
-        match palette.mode {
-            ThemeMode::Light => Color32::from_rgb(0x52, 0x52, 0x5B),
-            ThemeMode::Dark => palette.text_secondary,
-        }
-    };
-    let row_trash_bg = if cfg!(target_os = "android") {
-        Color32::from_rgb(0x24, 0x28, 0x32)
-    } else {
-        match palette.mode {
-            ThemeMode::Light => Color32::from_rgb(0xF8, 0xF9, 0xFA),
-            ThemeMode::Dark => palette.surface_subtle,
-        }
-    };
-
-    let flyout_frame = if cfg!(target_os = "android") {
-        Frame::NONE
-            .fill(Color32::from_rgb(0x19, 0x1C, 0x22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x5E, 0x65, 0x73)))
-            .corner_radius(CornerRadius::same(20))
-            .shadow(Shadow {
-                offset: [0, 14],
-                blur: 32,
-                spread: 0,
-                color: Color32::from_black_alpha(180),
-            })
-            .inner_margin(Margin::ZERO)
-    } else {
-        Frame::NONE
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.border))
-            .corner_radius(CornerRadius::same(10))
-            .shadow(Shadow {
-                offset: [0, 8],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(
-                    0,
-                    0,
-                    0,
-                    match palette.mode {
-                        ThemeMode::Light => 34,
-                        ThemeMode::Dark => 130,
-                    },
-                ),
-            })
-            .inner_margin(Margin::ZERO)
-    };
-
-    #[cfg(target_os = "android")]
-    {
-        ctx.layer_painter(egui::LayerId::new(
-            Order::Middle,
-            Id::new("simpan_history_android_backdrop"),
-        ))
-        .rect_filled(screen, CornerRadius::ZERO, palette.backdrop);
-    }
-
-    let area_resp = Area::new(Id::new("simpan_history_flyout"))
-        .order(Order::Foreground)
-        .fixed_pos(pos2(flyout_x, anchor_top))
-        .show(ctx, |ui| {
-            flyout_frame.show(ui, |ui| {
-                ui.set_width(flyout_w);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-                // 1. Header bersih: judul `Riwayat` tepat di tengah + ikon hapus semua di kanan
-                let (header_rect, _) = ui.allocate_exact_size(vec2(flyout_w, 44.0), Sense::hover());
-                let title_galley = ui.painter().layout_no_wrap(
-                    "Riwayat".to_string(),
-                    egui::FontId::proportional(15.0),
-                    palette.text_primary,
-                );
-                ui.painter().galley(
-                    pos2(
-                        header_rect.center().x - title_galley.size().x * 0.5,
-                        header_rect.center().y - title_galley.size().y * 0.5,
-                    ),
-                    title_galley,
-                    palette.text_primary,
-                );
-
-                // Tombol hapus semua (Regular_TrashCan) di sisi kanan header
-                let clear_btn_rect = Rect::from_center_size(
-                    pos2(header_rect.right() - 24.0, header_rect.center().y),
-                    vec2(30.0, 30.0),
-                );
-                let clear_enabled = data.total_count > 0;
-                let clear_resp = ui.interact(
-                    clear_btn_rect,
-                    Id::new("simpan_history_clear_all_btn"),
-                    if clear_enabled {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                );
-                if clear_enabled && clear_resp.hovered() {
-                    ui.painter().rect_filled(
-                        clear_btn_rect,
-                        CornerRadius::same(7),
-                        palette.danger_soft,
-                    );
-                }
-                let clear_fg = if !clear_enabled {
-                    trash_color.gamma_multiply(0.38)
-                } else if clear_resp.hovered() {
-                    palette.danger
-                } else {
-                    trash_color
-                };
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(clear_btn_rect.center(), vec2(15.5, 15.5)),
-                    IconKind::Trash,
-                    clear_fg,
-                );
-                let clear_resp = if clear_enabled {
-                    clear_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Hapus semua riwayat")
-                } else {
-                    clear_resp.on_hover_text("Riwayat masih kosong")
-                };
-                if clear_resp.clicked() {
-                    action = HistoryAction::ClearAll;
-                }
-
-                // Garis pemisah tipis bawah header
-                paint_horizontal_divider(ui, flyout_w, divider_color);
-
-                // 2. Isi daftar riwayat (atau pesan kosong rapi)
-                if data.entries.is_empty() {
-                    let empty_color = if cfg!(target_os = "android") {
-                        Color32::from_rgb(0xAE, 0xB6, 0xBE)
-                    } else {
-                        palette.text_muted
-                    };
-                    let empty_text = if cfg!(target_os = "android") {
-                        "Belum ada riwayat"
-                    } else {
-                        "Riwayat masih kosong"
-                    };
-                    ui.allocate_ui_with_layout(
-                        vec2(flyout_w, 84.0),
-                        Layout::centered_and_justified(egui::Direction::TopDown),
-                        |ui| {
-                            ui.label(RichText::new(empty_text).size(13.5).color(empty_color));
-                        },
-                    );
-                } else {
-                    let max_list_h = if cfg!(target_os = "android") {
-                        (screen.height() - anchor_top - 160.0).clamp(180.0, 420.0)
-                    } else {
-                        (screen.height() - anchor_top - 48.0).clamp(160.0, 340.0)
-                    };
-                    ScrollArea::vertical()
-                        .max_height(max_list_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                            let total = data.entries.len();
-                            for (idx, entry) in data.entries.iter().enumerate() {
-                                let row_act = show_history_flyout_row(
-                                    ui,
-                                    palette,
-                                    entry,
-                                    flyout_w,
-                                    row_trash_bg,
-                                    trash_color,
-                                    thumbnails,
-                                    proxy_url,
-                                    runtime,
-                                );
-                                if !matches!(row_act, HistoryAction::None) {
-                                    action = row_act;
-                                }
-                                if idx + 1 < total {
-                                    paint_horizontal_divider(ui, flyout_w, divider_color);
-                                }
-                            }
-                        });
-                }
-            });
-        });
-
-    // Tutup otomatis (light-dismiss) saat tekan Esc atau klik di luar area flyout & tombol Riwayat
-    if matches!(action, HistoryAction::None) {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            action = HistoryAction::Close;
-        } else if ctx.input(|i| i.pointer.any_pressed()) {
-            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                let inside_flyout = area_resp.response.rect.contains(pos);
-                let inside_toggle = history_button_rect.is_some_and(|r| r.contains(pos));
-                if !inside_flyout && !inside_toggle {
-                    action = HistoryAction::Close;
-                }
-            }
-        }
-    }
 
     action
 }

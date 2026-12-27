@@ -3,28 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "android")]
-use egui::{pos2, Align, Color32, FontId, Layout, Rect, Sense, StrokeKind};
-use egui::{vec2, Align2, Area, CornerRadius, Frame, Id, Margin, Order, RichText, Shadow, Stroke};
+use egui::{
+    pos2, vec2, Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin,
+    Order, Rect, RichText, Sense, Shadow, Stroke, StrokeKind,
+};
 
-#[cfg(target_os = "android")]
 use crate::ui::android_ui::{android_composer_top_y, android_safe_top};
-#[cfg(target_os = "android")]
-use crate::ui::icons::paint_icon;
-use crate::ui::icons::IconKind;
-#[cfg(not(target_os = "android"))]
-use crate::ui::icons::{accent_link_button, icon_button};
+use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::SimpanPalette;
-#[cfg(not(target_os = "android"))]
-use crate::ui::theme::ThemeMode;
 
-#[cfg(not(target_os = "android"))]
-const TOAST_LIFETIME: Duration = Duration::from_secs(5);
-#[cfg(target_os = "android")]
-const TOAST_LIFETIME: Duration = Duration::from_millis(2800);
-#[cfg(not(target_os = "android"))]
-const MAX_VISIBLE_TOASTS: usize = 3;
-#[cfg(target_os = "android")]
+const TOAST_LIFETIME: Duration = Duration::from_millis(3200);
 const MAX_VISIBLE_TOASTS: usize = 1;
 
 /// Menentukan label file/judul yang manusiawi untuk toast selesai unduhan.
@@ -162,26 +150,13 @@ impl ToastManager {
             return None;
         }
 
-        #[cfg(target_os = "android")]
-        {
-            let _ = palette;
-            self.show_android_pill(ctx)
-        }
-
-        #[cfg(not(target_os = "android"))]
-        {
-            self.show_desktop_stack(ctx, palette)
-        }
+        let _ = palette;
+        self.show_modern_pill(ctx)
     }
 
-    /// Pil snackbar modern 1 baris khusus Android yang melayang rapi tepat di atas chip platform
-    /// tanpa pernah menindih thumbnail/judul kartu unduhan, tanpa garis kiri jadul, dan hilang
-    /// otomatis secara halus dalam 2,8 detik.
-    #[cfg(target_os = "android")]
-    fn show_android_pill(&mut self, ctx: &egui::Context) -> Option<ToastActionKind> {
-        let Some(toast) = self.items.last().cloned() else {
-            return None;
-        };
+    /// Pil snackbar modern 1 baris terpadu: di atas komposer pada Android, di atas tengah pada Desktop.
+    fn show_modern_pill(&mut self, ctx: &egui::Context) -> Option<ToastActionKind> {
+        let toast = self.items.last().cloned()?;
 
         let elapsed = toast.created_at.elapsed().as_secs_f32();
         let total = TOAST_LIFETIME.as_secs_f32();
@@ -198,10 +173,16 @@ impl ToastManager {
         }
 
         let screen = ctx.content_rect();
-        let safe_top = android_safe_top(ctx);
-        let composer_top = android_composer_top_y(ctx);
-        let pill_y = (composer_top - 52.0).max(safe_top + 10.0);
-        let max_pill_w = (screen.width() - 32.0).clamp(220.0, 328.0);
+        let (pill_y, max_pill_w) = if cfg!(target_os = "android") {
+            let safe_top = android_safe_top(ctx);
+            let composer_top = android_composer_top_y(ctx);
+            (
+                (composer_top - 52.0).max(safe_top + 10.0),
+                (screen.width() - 32.0).clamp(220.0, 328.0),
+            )
+        } else {
+            (16.0, (screen.width() - 320.0).clamp(260.0, 440.0))
+        };
 
         let line = format_android_toast_line(&toast.title, toast.message.as_deref());
         let has_action = toast.action.is_some();
@@ -365,116 +346,6 @@ impl ToastManager {
                             }
                         });
                     });
-            });
-
-        if let Some(id) = dismiss_id {
-            self.items.retain(|t| t.id != id);
-        }
-
-        triggered_action
-    }
-
-    #[cfg(not(target_os = "android"))]
-    fn show_desktop_stack(
-        &mut self,
-        ctx: &egui::Context,
-        palette: &SimpanPalette,
-    ) -> Option<ToastActionKind> {
-        // Jadwalkan repaint ringan agar toast hilang otomatis tepat waktu
-        ctx.request_repaint_after(Duration::from_millis(250));
-
-        let mut triggered_action = None;
-        let mut dismiss_id = None;
-
-        Area::new(Id::new("simpan_toast_stack"))
-            .order(Order::Tooltip)
-            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -76.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(340.0);
-                ui.spacing_mut().item_spacing.y = 8.0;
-
-                for toast in &self.items {
-                    let tone_color = match toast.tone {
-                        ToastTone::Success => palette.success,
-                        ToastTone::Info => palette.accent,
-                        ToastTone::Warning => palette.warning,
-                        ToastTone::Error => palette.danger,
-                    };
-
-                    Frame::NONE
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0_f32, tone_color.gamma_multiply(0.55)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 10))
-                        .shadow(Shadow {
-                            offset: [0, 8],
-                            blur: 24,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(
-                                if palette.mode == ThemeMode::Dark {
-                                    150
-                                } else {
-                                    40
-                                },
-                            ),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(310.0);
-                            ui.horizontal_top(|ui| {
-                                // Strip indikator warna kiri
-                                let (bar_rect, _) =
-                                    ui.allocate_exact_size(vec2(3.5, 32.0), egui::Sense::hover());
-                                ui.painter().rect_filled(
-                                    bar_rect,
-                                    CornerRadius::same(2),
-                                    tone_color,
-                                );
-
-                                ui.vertical(|ui| {
-                                    ui.set_width(256.0);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        RichText::new(&toast.title)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    if let Some(msg) = &toast.message {
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .size(12.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                    }
-                                    if let (Some(lbl), Some(act)) =
-                                        (&toast.action_label, &toast.action)
-                                    {
-                                        ui.add_space(2.0);
-                                        if accent_link_button(ui, palette, lbl).clicked() {
-                                            triggered_action = Some(act.clone());
-                                            dismiss_id = Some(toast.id);
-                                        }
-                                    }
-                                });
-
-                                if icon_button(
-                                    ui,
-                                    palette,
-                                    IconKind::Close,
-                                    22.0,
-                                    "Tutup",
-                                    false,
-                                    false,
-                                    true,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    dismiss_id = Some(toast.id);
-                                }
-                            });
-                        });
-                }
             });
 
         if let Some(id) = dismiss_id {

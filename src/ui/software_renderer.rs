@@ -346,7 +346,6 @@ fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
     dy < 0.0 || (dy == 0.0 && dx > 0.0)
 }
 
-#[cfg(any(target_os = "android", test))]
 struct CachedFullscreenBg {
     tex_id: TextureId,
     tex_gen: u64,
@@ -364,7 +363,6 @@ pub(crate) struct SoftwareRenderer {
     pub(crate) framebuffer: Vec<[u8; 4]>,
     textures: HashMap<TextureId, CpuTexture>,
     next_tex_gen: u64,
-    #[cfg(any(target_os = "android", test))]
     cached_bg: Option<CachedFullscreenBg>,
 }
 
@@ -376,7 +374,6 @@ impl SoftwareRenderer {
             framebuffer: Vec::new(),
             textures: HashMap::new(),
             next_tex_gen: 1,
-            #[cfg(any(target_os = "android", test))]
             cached_bg: None,
         }
     }
@@ -390,10 +387,7 @@ impl SoftwareRenderer {
             if self.framebuffer.capacity() > width * height + 262_144 {
                 self.framebuffer.shrink_to_fit();
             }
-            #[cfg(any(target_os = "android", test))]
-            {
-                self.cached_bg = None;
-            }
+            self.cached_bg = None;
         }
     }
 
@@ -401,10 +395,7 @@ impl SoftwareRenderer {
         self.width = 0;
         self.height = 0;
         self.framebuffer = Vec::new();
-        #[cfg(any(target_os = "android", test))]
-        {
-            self.cached_bg = None;
-        }
+        self.cached_bg = None;
     }
 
     pub(crate) fn apply_texture_delta(&mut self, id: TextureId, delta: &ImageDelta) {
@@ -426,16 +417,14 @@ impl SoftwareRenderer {
 
     pub(crate) fn free_texture(&mut self, id: TextureId) {
         self.textures.remove(&id);
-        #[cfg(any(target_os = "android", test))]
         if self.cached_bg.as_ref().is_some_and(|bg| bg.tex_id == id) {
             self.cached_bg = None;
         }
     }
 
-    /// Menyiapkan cache raster wallpaper layar penuh sekali saja untuk Android sehingga setiap
-    /// redraw penuh (saat keyboard naik/turun, geser chip, atau buka Bottom Sheet) hanya perlu
-    /// menyalin memori (`memcpy` < 0,5 ms) alih-alih menyaring ulang 1,15 juta piksel.
-    #[cfg(any(target_os = "android", test))]
+    /// Menyiapkan cache raster wallpaper layar penuh sekali saja untuk Android & Desktop
+    /// sehingga setiap redraw hanya menyalin memori (`memcpy` < 0,5 ms) alih-alih menyaring
+    /// ulang ratusan ribu hingga jutaan piksel setiap frame.
     fn ensure_cached_fullscreen_bg(
         &mut self,
         primitives: &[egui::ClippedPrimitive],
@@ -518,7 +507,6 @@ impl SoftwareRenderer {
         if w == 0 || h == 0 {
             return;
         }
-        #[cfg(any(target_os = "android", test))]
         if let Some((occ_idx, occ_index_off)) = last_opaque_quad_covering_region(
             primitives,
             &self.textures,
@@ -570,7 +558,6 @@ impl SoftwareRenderer {
                 return;
             }
         }
-        #[cfg(any(target_os = "android", test))]
         if self.ensure_cached_fullscreen_bg(primitives, w, h, pixels_per_point) {
             let mut fb = std::mem::take(&mut self.framebuffer);
             if fb.len() >= w * h {
@@ -622,8 +609,7 @@ impl SoftwareRenderer {
 
     /// Merasterisasi ulang hanya area kotak kotor (`region = [rx0, ry0, rx1, ry1]` dalam piksel)
     /// ke framebuffer CPU yang persisten sehingga animasi lokal (seperti orbit 124 dp) hanya
-    /// menggambar ~4% piksel layar dan mengunci 60+ FPS stabil.
-    #[cfg(any(target_os = "android", test))]
+    /// menggambar ~4% piksel layar dan mengunci 60+ FPS stabil dengan CPU minimal.
     pub(crate) fn paint_primitives_region(
         &mut self,
         primitives: &[egui::ClippedPrimitive],
@@ -1003,7 +989,6 @@ fn draw_mesh_from_index(
 }
 
 /// Memeriksa apakah primitif pertama adalah 1 quad wallpaper buram layar penuh yang dapat di-cache.
-#[cfg(any(target_os = "android", test))]
 fn extract_fullscreen_opaque_wallpaper(
     primitives: &[egui::ClippedPrimitive],
     textures: &HashMap<TextureId, CpuTexture>,
@@ -1065,7 +1050,6 @@ fn extract_fullscreen_opaque_wallpaper(
 /// Mencari pasangan `(prim_idx, index_offset)` terakhir yang berisi quad buram 100% yang
 /// menutupi seluruh `region = [rx0, ry0, rx1, ry1]` (termasuk bila `egui` menggabungkan beberapa
 /// bentuk ke dalam satu `ClippedPrimitive`), sehingga seluruh lapisan di bawahnya dilewati.
-#[cfg(any(target_os = "android", test))]
 fn last_opaque_quad_covering_region(
     primitives: &[egui::ClippedPrimitive],
     textures: &HashMap<TextureId, CpuTexture>,
@@ -1254,7 +1238,11 @@ fn blend_span_const_premul(dst_slice: &mut [[u8; 4]], solid: [u8; 4]) {
 fn tighten_edge_span(v: f32, step_x: f32, inv_step_x: f32, k_lo: &mut i32, k_hi: &mut i32) -> bool {
     if step_x > 0.0 {
         if v < 0.0 {
-            let need = (-v * inv_step_x).ceil() as i32;
+            let need_f = (-v * inv_step_x).ceil();
+            if need_f >= (*k_hi as f32) {
+                return false;
+            }
+            let need = need_f.max(0.0) as i32;
             if need > *k_lo {
                 *k_lo = need;
             }
@@ -1263,14 +1251,222 @@ fn tighten_edge_span(v: f32, step_x: f32, inv_step_x: f32, k_lo: &mut i32, k_hi:
         if v < 0.0 {
             return false;
         }
-        let lim = (-v * inv_step_x).floor() as i32 + 1;
-        if lim < *k_hi {
-            *k_hi = lim;
+        let lim_f = (-v * inv_step_x).floor() + 1.0;
+        if lim_f < (*k_hi as f32) {
+            *k_hi = lim_f.max(0.0) as i32;
         }
     } else if v < 0.0 {
         return false;
     }
     *k_lo < *k_hi
+}
+
+/// Hasil deteksi area berubah antar-frame untuk jalur cepat rasterisasi parsial (Android & Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirtyRegion {
+    Clean,
+    Partial([i32; 4]),
+    Full,
+}
+
+/// Menghitung hash FNV-1a 64-bit dan kotak piksel terklip untuk setiap primitif frame.
+pub(crate) fn collect_primitive_digests(
+    primitives: &[egui::ClippedPrimitive],
+    ppp: f32,
+    buf_w: i32,
+    buf_h: i32,
+) -> Vec<(u64, [i32; 4])> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    #[inline(always)]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+
+    let mut out = Vec::with_capacity(primitives.len());
+    for cp in primitives {
+        let mut h = FNV_OFFSET;
+        mix(&mut h, ppp.to_bits() as u64);
+        mix(&mut h, cp.clip_rect.min.x.to_bits() as u64);
+        mix(&mut h, cp.clip_rect.min.y.to_bits() as u64);
+        mix(&mut h, cp.clip_rect.max.x.to_bits() as u64);
+        mix(&mut h, cp.clip_rect.max.y.to_bits() as u64);
+
+        let clip_x0 = (cp.clip_rect.min.x * ppp).floor() as i32;
+        let clip_y0 = (cp.clip_rect.min.y * ppp).floor() as i32;
+        let clip_x1 = (cp.clip_rect.max.x * ppp).ceil() as i32;
+        let clip_y1 = (cp.clip_rect.max.y * ppp).ceil() as i32;
+
+        let bounds = match &cp.primitive {
+            Primitive::Mesh(mesh) => {
+                match mesh.texture_id {
+                    TextureId::Managed(id) => {
+                        mix(&mut h, 1);
+                        mix(&mut h, id);
+                    }
+                    TextureId::User(id) => {
+                        mix(&mut h, 2);
+                        mix(&mut h, id);
+                    }
+                }
+                mix(&mut h, mesh.indices.len() as u64);
+                mix(&mut h, mesh.vertices.len() as u64);
+                for &idx in &mesh.indices {
+                    mix(&mut h, idx as u64);
+                }
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for v in &mesh.vertices {
+                    let p = ((v.pos.x.to_bits() as u64) << 32) | (v.pos.y.to_bits() as u64);
+                    let uv = ((v.uv.x.to_bits() as u64) << 32) | (v.uv.y.to_bits() as u64);
+                    let col = u32::from_ne_bytes(v.color.to_array()) as u64;
+                    mix(&mut h, p);
+                    mix(&mut h, uv);
+                    mix(&mut h, col);
+                    let px = v.pos.x * ppp;
+                    let py = v.pos.y * ppp;
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+                    [
+                        ((min_x.floor() as i32) - 2).max(clip_x0).clamp(0, buf_w),
+                        ((min_y.floor() as i32) - 2).max(clip_y0).clamp(0, buf_h),
+                        ((max_x.ceil() as i32) + 2).min(clip_x1).clamp(0, buf_w),
+                        ((max_y.ceil() as i32) + 2).min(clip_y1).clamp(0, buf_h),
+                    ]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            }
+            Primitive::Callback(_) => {
+                mix(&mut h, 0xFFFF_FFFF);
+                [
+                    clip_x0.clamp(0, buf_w),
+                    clip_y0.clamp(0, buf_h),
+                    clip_x1.clamp(0, buf_w),
+                    clip_y1.clamp(0, buf_h),
+                ]
+            }
+        };
+        out.push((h, bounds));
+    }
+    out
+}
+
+fn union_dirty_rect(acc: Option<[i32; 4]>, r: [i32; 4]) -> Option<[i32; 4]> {
+    if r[0] >= r[2] || r[1] >= r[3] {
+        return acc;
+    }
+    Some(match acc {
+        Some(a) => [
+            a[0].min(r[0]),
+            a[1].min(r[1]),
+            a[2].max(r[2]),
+            a[3].max(r[3]),
+        ],
+        None => r,
+    })
+}
+
+pub(crate) fn compute_dirty_region_px(
+    prev: &[(u64, [i32; 4])],
+    cur: &[(u64, [i32; 4])],
+    primitives: &[egui::ClippedPrimitive],
+    updated_textures: &[(TextureId, ImageDelta)],
+    ppp: f32,
+    buf_w: i32,
+    buf_h: i32,
+) -> DirtyRegion {
+    let mut dirty: Option<[i32; 4]> = None;
+
+    let mut prefix = 0usize;
+    let min_len = prev.len().min(cur.len());
+    while prefix < min_len && prev[prefix] == cur[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix)
+        && prev[prev.len() - 1 - suffix] == cur[cur.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    for &(_, b) in &prev[prefix..prev.len() - suffix] {
+        dirty = union_dirty_rect(dirty, b);
+    }
+    for &(_, b) in &cur[prefix..cur.len() - suffix] {
+        dirty = union_dirty_rect(dirty, b);
+    }
+
+    for &(tex_id, _) in updated_textures {
+        if let Some(tb) = texture_dirty_bounds_px(primitives, tex_id, ppp, buf_w, buf_h) {
+            dirty = union_dirty_rect(dirty, tb);
+        }
+    }
+
+    let Some(reg) = dirty else {
+        return DirtyRegion::Clean;
+    };
+
+    let rw = (reg[2] - reg[0]).max(0) as i64;
+    let rh = (reg[3] - reg[1]).max(0) as i64;
+    let total = (buf_w as i64) * (buf_h as i64);
+    if rw <= 0 || rh <= 0 {
+        DirtyRegion::Clean
+    } else if rw * rh * 4 >= total * 3 {
+        DirtyRegion::Full
+    } else {
+        DirtyRegion::Partial(reg)
+    }
+}
+
+fn texture_dirty_bounds_px(
+    primitives: &[egui::ClippedPrimitive],
+    target_tex: TextureId,
+    ppp: f32,
+    buf_w: i32,
+    buf_h: i32,
+) -> Option<[i32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for cp in primitives {
+        let Primitive::Mesh(mesh) = &cp.primitive else {
+            continue;
+        };
+        if mesh.texture_id != target_tex {
+            continue;
+        }
+        for v in &mesh.vertices {
+            let px = v.pos.x * ppp;
+            let py = v.pos.y * ppp;
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    }
+
+    if !min_x.is_finite() || !min_y.is_finite() || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let left = ((min_x.floor() as i32) - 2).clamp(0, buf_w);
+    let top = ((min_y.floor() as i32) - 2).clamp(0, buf_h);
+    let right = ((max_x.ceil() as i32) + 2).clamp(0, buf_w);
+    let bottom = ((max_y.ceil() as i32) + 2).clamp(0, buf_h);
+    if left >= right || top >= bottom {
+        None
+    } else {
+        Some([left, top, right, bottom])
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1844,6 +2040,33 @@ mod tests {
     use egui::{pos2, Color32, ColorImage};
 
     use super::*;
+
+    #[test]
+    fn tighten_edge_span_does_not_overflow_on_nearly_horizontal_edge() {
+        let mut k_lo = 0_i32;
+        let mut k_hi = 560_i32;
+        let step_x = -1.0e-6_f32;
+        assert!(tighten_edge_span(
+            5000.0,
+            step_x,
+            1.0 / step_x,
+            &mut k_lo,
+            &mut k_hi
+        ));
+        assert_eq!(k_lo, 0);
+        assert_eq!(k_hi, 560);
+
+        let mut k_lo2 = 0_i32;
+        let mut k_hi2 = 560_i32;
+        let step_pos = 1.0e-6_f32;
+        assert!(!tighten_edge_span(
+            -5000.0,
+            step_pos,
+            1.0 / step_pos,
+            &mut k_lo2,
+            &mut k_hi2
+        ));
+    }
 
     #[test]
     fn premultiplied_porter_duff_over_blends_accurately() {

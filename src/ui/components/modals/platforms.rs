@@ -1,23 +1,16 @@
 //! Modal panduan 7 platform media sosial publik yang didukung Simpan beserta contoh tautan.
 
-use egui::{vec2, Context, Id, Margin, RichText};
-#[cfg(target_os = "android")]
 use egui::{
-    Align, Align2, Area, Color32, CornerRadius, Frame, Key, Layout, Order, Rect, Sense, Stroke,
+    vec2, Align, Area, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Order, Rect,
+    RichText, Sense, Stroke,
 };
-#[cfg(not(target_os = "android"))]
-use egui::{Modal, ScrollArea};
 
 use crate::core::models::Platform;
-#[cfg(target_os = "android")]
-use crate::ui::android_ui::{android_safe_bottom, android_smooth_scroll_vertical};
-#[cfg(not(target_os = "android"))]
-use crate::ui::icons::{icon_button, secondary_button, IconKind};
-#[cfg(target_os = "android")]
+use crate::ui::android_ui::{
+    android_safe_bottom, android_smooth_scroll_vertical, modern_dialog_layout,
+};
 use crate::ui::icons::{paint_icon, IconKind};
 use crate::ui::theme::SimpanPalette;
-#[cfg(not(target_os = "android"))]
-use crate::ui::theme::{modal_frame, subtle_box_frame};
 
 /// Aksi hasil interaksi pada modal 7 Platform Didukung.
 pub enum PlatformsAction {
@@ -28,50 +21,40 @@ pub enum PlatformsAction {
 
 struct PlatformDetail {
     platform: Platform,
-    #[cfg_attr(target_os = "android", allow(dead_code))]
-    summary: &'static str,
     example: &'static str,
 }
 
 const PLATFORM_DETAILS: [PlatformDetail; 7] = [
     PlatformDetail {
         platform: Platform::TikTok,
-        summary: "Video vertikal 9:16 (MP4 H.264), Sound MP3/M4A, tautan pendek vm/vt",
         example: "https://www.tiktok.com/@creator/video/7345678901234567890",
     },
     PlatformDetail {
         platform: Platform::YouTube,
-        summary: "Video hingga 4K, Shorts, Audio MP3/M4A, Subtitle .SRT/Embed, Playlist",
         example: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
     },
     PlatformDetail {
         platform: Platform::Instagram,
-        summary: "Reels HD & pemilih multi-klip Carousel (/p/, /reel/, /share/)",
         example: "https://www.instagram.com/reel/Cx9AbC12345/",
     },
     PlatformDetail {
         platform: Platform::Facebook,
-        summary: "Watch, Reels, klip halaman publik, dan tautan fb.watch",
         example: "https://www.facebook.com/reel/987654321098765",
     },
     PlatformDetail {
         platform: Platform::X,
-        summary: "Video publik & GIF animasi (x.com / twitter.com)",
         example: "https://x.com/rustlang/status/1890123456789012345",
     },
     PlatformDetail {
         platform: Platform::Pinterest,
-        summary: "Video Pin publik, GIF animasi, domain regional & tautan pin.it",
         example: "https://www.pinterest.com/pin/1234567890123456/",
     },
     PlatformDetail {
         platform: Platform::Threads,
-        summary: "Video tunggal & postingan multi-media (threads.com / threads.net)",
         example: "https://www.threads.com/@simpan/post/CuX_uyAB012",
     },
 ];
 
-#[cfg(target_os = "android")]
 fn android_platform_short_desc(platform: Platform) -> &'static str {
     match platform {
         Platform::TikTok => "Video & audio",
@@ -79,13 +62,12 @@ fn android_platform_short_desc(platform: Platform) -> &'static str {
         Platform::Instagram => "Reels & carousel",
         Platform::Facebook => "Watch & Reels",
         Platform::X => "Video & GIF",
-        Platform::Pinterest => "Pin video & GIF",
+        Platform::Pinterest => "Pin foto, video & GIF",
         Platform::Threads => "Video & multi-media",
     }
 }
 
-/// Merender Bottom Sheet daftar 7 platform didukung modern khusus Android.
-#[cfg(target_os = "android")]
+/// Merender dialog daftar 7 platform didukung modern terpadu.
 pub fn show_platforms_modal(ctx: &Context, palette: &SimpanPalette, open: bool) -> PlatformsAction {
     if !open {
         return PlatformsAction::None;
@@ -121,40 +103,38 @@ pub fn show_platforms_modal(ctx: &Context, palette: &SimpanPalette, open: bool) 
         action = PlatformsAction::Close;
     }
 
-    let sheet_w = screen.width().clamp(300.0, 520.0);
-    let inner_w = (sheet_w - 32.0).max(268.0);
-    let sheet_corners = CornerRadius {
-        nw: 26,
-        ne: 26,
-        sw: 0,
-        se: 0,
-    };
+    let layout = modern_dialog_layout(screen, safe_bottom, 520.0);
+    let inner_w = layout.inner_width;
+    let pad_h = if cfg!(target_os = "android") { 16 } else { 20 };
 
     Area::new(Id::new("simpan_platforms_sheet"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
+        .anchor(layout.anchor, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(sheet_bg)
                 .stroke(Stroke::new(1.0_f32, sheet_rim))
-                .corner_radius(sheet_corners)
+                .corner_radius(layout.corners)
+                .shadow(layout.shadow)
                 .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 10,
+                    left: pad_h,
+                    right: pad_h,
+                    top: layout.top_margin,
                     bottom: 0,
                 })
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
-                        CornerRadius::same(2),
-                        Color32::from_rgb(0x52, 0x5A, 0x6C),
-                    );
-                    ui.add_space(10.0);
+                    if layout.show_grab_handle {
+                        let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(hr.center(), vec2(38.0, 4.0)),
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x52, 0x5A, 0x6C),
+                        );
+                        ui.add_space(10.0);
+                    }
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -191,7 +171,14 @@ pub fn show_platforms_modal(ctx: &Context, palette: &SimpanPalette, open: bool) 
 
                     ui.add_space(10.0);
 
-                    let max_scroll_h = (screen.height() - safe_bottom - 180.0).clamp(220.0, 460.0);
+                    let max_scroll_h = (screen.height() - safe_bottom - 180.0).clamp(
+                        220.0,
+                        if cfg!(target_os = "android") {
+                            460.0
+                        } else {
+                            520.0
+                        },
+                    );
                     android_smooth_scroll_vertical(
                         ui,
                         "simpan_android_platforms_scroll",
@@ -284,126 +271,9 @@ pub fn show_platforms_modal(ctx: &Context, palette: &SimpanPalette, open: bool) 
                         },
                     );
 
-                    ui.add_space((safe_bottom + 14.0).max(20.0));
+                    ui.add_space(layout.bottom_pad);
                 });
         });
-
-    action
-}
-
-/// Merender modal daftar 7 platform yang didukung (Desktop).
-#[cfg(not(target_os = "android"))]
-pub fn show_platforms_modal(ctx: &Context, palette: &SimpanPalette, open: bool) -> PlatformsAction {
-    if !open {
-        return PlatformsAction::None;
-    }
-
-    let mut action = PlatformsAction::None;
-
-    let modal_resp = Modal::new(Id::new("simpan_platforms_modal"))
-        .backdrop_color(palette.backdrop)
-        .frame(modal_frame(palette))
-        .show(ctx, |ui| {
-            let max_w = (ctx.content_rect().width() - 24.0).clamp(296.0, 540.0);
-            ui.set_width(max_w);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("7 Platform yang Didukung")
-                        .size(16.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        palette,
-                        IconKind::Close,
-                        28.0,
-                        "Tutup (Esc)",
-                        false,
-                        false,
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        action = PlatformsAction::Close;
-                    }
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Simpan mendukung video & audio publik (non-DRM) secara 100% lokal memakai Full Rust, egui, dan yt-dlp — gratis tanpa akun, tanpa batasan harian, dan tanpa telemetri.",
-                )
-                .size(12.5)
-                .color(palette.text_muted),
-            );
-            ui.add_space(10.0);
-
-            ScrollArea::vertical()
-                .max_height(360.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 7.0;
-                    for item in &PLATFORM_DETAILS {
-                        subtle_box_frame(palette)
-                            .inner_margin(Margin::symmetric(12, 9))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let left_w = (ui.available_width() - 108.0).max(160.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(left_w);
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let (dot_r, _) = ui.allocate_exact_size(
-                                                vec2(8.0, 14.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(
-                                                dot_r.center(),
-                                                4.0,
-                                                palette.platform_color(item.platform),
-                                            );
-                                            ui.label(
-                                                RichText::new(item.platform.display_name())
-                                                    .size(13.5)
-                                                    .strong()
-                                                    .color(palette.text_primary),
-                                            );
-                                        });
-                                        ui.label(
-                                            RichText::new(item.summary)
-                                                .size(12.0)
-                                                .color(palette.text_muted),
-                                        );
-                                    });
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if secondary_button(ui, palette, "Coba contoh", true)
-                                                .clicked()
-                                            {
-                                                action = PlatformsAction::TryExample(
-                                                    item.example.to_string(),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-                });
-        });
-
-    if modal_resp.should_close() && matches!(action, PlatformsAction::None) {
-        action = PlatformsAction::Close;
-    }
 
     action
 }

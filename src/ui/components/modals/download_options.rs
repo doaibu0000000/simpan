@@ -9,13 +9,9 @@ use std::collections::HashSet;
 
 use egui::epaint::RectShape;
 use egui::{
-    pos2, vec2, Align, Align2, Context, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    pos2, vec2, Align, Align2, Area, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Id,
+    Key, Layout, Margin, Order, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
-#[cfg(target_os = "android")]
-use egui::{Area, Color32, Order};
-#[cfg(not(target_os = "android"))]
-use egui::{ComboBox, Modal, ScrollArea};
 
 use crate::core::engine::carousel::CarouselMediaItem;
 use crate::core::engine::fast_download::{AlbumPhotoItem, FastDownloadMode, FastDownloadPlan};
@@ -23,28 +19,18 @@ use crate::core::engine::formats::{
     build_structured_quality_catalog, QualityPresetOption, StructuredQualityCatalog,
 };
 use crate::core::engine::playlist::{PlaylistEntry, PlaylistInfo};
-#[cfg(not(target_os = "android"))]
-use crate::core::formatters::format_subtitle_mode_label;
 use crate::core::formatters::{format_bytes, format_duration};
 use crate::core::models::{
     DownloadQualityPreset, GalleryPhotoItem, MediaInfo, Platform, SubtitleDownloadMode,
 };
 use crate::core::platform::ParsedPlatformUrl;
-#[cfg(target_os = "android")]
 use crate::ui::android_ui::{
     android_safe_bottom, android_smooth_scroll_horizontal, android_smooth_scroll_vertical,
+    modern_dialog_layout,
 };
-#[cfg(target_os = "android")]
-use crate::ui::icons::paint_refresh_icon;
-#[cfg(not(target_os = "android"))]
-use crate::ui::icons::{close_circle_button, primary_action_button, secondary_button};
-use crate::ui::icons::{paint_icon, IconKind};
+use crate::ui::icons::{paint_icon, paint_refresh_icon, IconKind};
 use crate::ui::theme::SimpanPalette;
-#[cfg(not(target_os = "android"))]
-use crate::ui::theme::{modal_frame, subtle_box_frame};
-#[cfg(target_os = "android")]
-use crate::ui::thumbnails::adaptive_thumbnail_size;
-use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
+use crate::ui::thumbnails::{adaptive_thumbnail_size, cover_uv_rect, ThumbnailCache};
 
 /// Pilihan format tunggal yang dipilih pengguna dari modal kualitas.
 #[derive(Debug, Clone)]
@@ -115,7 +101,7 @@ impl MultiPresetKey {
         MultiPresetKey::AudioM4a,
     ];
 
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[allow(dead_code)]
     pub const fn label(self) -> &'static str {
         match self {
             MultiPresetKey::Best => "Kualitas Terbaik (MP4)",
@@ -127,7 +113,6 @@ impl MultiPresetKey {
         }
     }
 
-    #[cfg(target_os = "android")]
     const fn short_label(self) -> &'static str {
         match self {
             MultiPresetKey::Best => "Terbaik",
@@ -165,7 +150,6 @@ pub struct DownloadOptionsState {
     selected: Option<SelectedOptionKey>,
     selected_photo_indexes: HashSet<usize>,
     preview_photo_index: Option<usize>,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     last_loaded_thumb_url: Option<String>,
     show_extra_subtitles: bool,
     subtitle_filter: String,
@@ -334,32 +318,6 @@ impl DownloadOptionsState {
                 }
             }
         }
-    }
-
-    #[cfg(not(target_os = "android"))]
-    fn visible_keys(&self) -> Vec<SelectedOptionKey> {
-        let mut keys = Vec::new();
-        for i in 0..self.catalog.videos.len() {
-            keys.push(SelectedOptionKey::Video(i));
-        }
-        for i in 0..self.catalog.audios.len() {
-            keys.push(SelectedOptionKey::Audio(i));
-        }
-        for i in 0..self.catalog.primary_subtitles.len() {
-            keys.push(SelectedOptionKey::PrimarySubtitle(i));
-        }
-        if self.show_extra_subtitles {
-            let needle = self.subtitle_filter.trim().to_ascii_lowercase();
-            for (i, sub) in self.catalog.extra_subtitles.iter().enumerate() {
-                if needle.is_empty()
-                    || sub.label.to_ascii_lowercase().contains(&needle)
-                    || sub.lang.to_ascii_lowercase().contains(&needle)
-                {
-                    keys.push(SelectedOptionKey::ExtraSubtitle(i));
-                }
-            }
-        }
-        keys
     }
 
     pub fn is_multi_photo_mode(&self) -> bool {
@@ -635,67 +593,6 @@ impl DownloadOptionsState {
             }
         }
     }
-
-    #[cfg(not(target_os = "android"))]
-    fn summary_for_selected(&self) -> (IconKind, String, Option<String>) {
-        match self.selected {
-            Some(SelectedOptionKey::Video(idx)) => {
-                if let Some(v) = self.catalog.videos.get(idx) {
-                    return (
-                        IconKind::Film,
-                        format_video_row_text(
-                            &v.resolution_label,
-                            &v.container_label,
-                            v.estimated_filesize_bytes,
-                        ),
-                        v.quality_tag.clone(),
-                    );
-                }
-            }
-            Some(SelectedOptionKey::Audio(idx)) => {
-                if let Some(a) = self.catalog.audios.get(idx) {
-                    return (
-                        IconKind::Music,
-                        format_audio_row_text(
-                            &a.format_label,
-                            &a.bitrate_label,
-                            a.estimated_filesize_bytes,
-                        ),
-                        a.quality_tag.clone(),
-                    );
-                }
-            }
-            Some(SelectedOptionKey::PrimarySubtitle(idx)) => {
-                if let Some(s) = self.catalog.primary_subtitles.get(idx) {
-                    return (
-                        IconKind::Subtitles,
-                        format!("{}  ·  SRT", s.label),
-                        Some(if s.is_auto_generated {
-                            "Otomatis".to_string()
-                        } else {
-                            "Manual".to_string()
-                        }),
-                    );
-                }
-            }
-            Some(SelectedOptionKey::ExtraSubtitle(idx)) => {
-                if let Some(s) = self.catalog.extra_subtitles.get(idx) {
-                    return (
-                        IconKind::Subtitles,
-                        format!("{}  ·  SRT", s.label),
-                        Some(if s.is_auto_generated {
-                            "Otomatis".to_string()
-                        } else {
-                            "Manual".to_string()
-                        }),
-                    );
-                }
-            }
-            None => {}
-        }
-
-        (IconKind::Film, "Pilih kualitas unduhan".to_string(), None)
-    }
 }
 
 fn format_video_row_text(res: &str, container: &str, bytes: Option<u64>) -> String {
@@ -712,9 +609,8 @@ fn format_audio_row_text(fmt: &str, bitrate: &str, bytes: Option<u64>) -> String
     }
 }
 
-/// Merender Bottom Sheet pemilihan kualitas modern khusus Android (gelap eksklusif, kartu
-/// terkelompok halus, target sentuh 44 dp, chip 1-ketuk tanpa dropdown desktop lama).
-#[cfg(target_os = "android")]
+/// Merender dialog/Bottom Sheet pemilihan kualitas modern terpadu (gelap eksklusif, kartu
+/// terkelompok halus, chip 1-klik tanpa dropdown lama; adaptif Android & Desktop).
 pub fn show_download_options_modal(
     ctx: &Context,
     palette: &SimpanPalette,
@@ -732,6 +628,7 @@ pub fn show_download_options_modal(
     let sheet_rim = Color32::from_rgb(0x5E, 0x68, 0x7C);
     let group_bg = Color32::from_rgb(0x1C, 0x20, 0x29);
     let tonal_bg = Color32::from_rgb(0x25, 0x2A, 0x35);
+    let tonal_hover = Color32::from_rgb(0x2D, 0x33, 0x41);
     let tonal_pressed = Color32::from_rgb(0x32, 0x39, 0x48);
     let divider_col = Color32::from_rgb(0x2A, 0x30, 0x3D);
     let selected_bg = Color32::from_rgb(0x10, 0x2D, 0x35);
@@ -740,11 +637,13 @@ pub fn show_download_options_modal(
     let text_primary = Color32::from_rgb(0xF3, 0xF4, 0xF6);
     let text_secondary = Color32::from_rgb(0xA1, 0xAB, 0xB8);
     let accent = Color32::from_rgb(0x00, 0xC1, 0xCD);
+    let accent_hover = Color32::from_rgb(0x16, 0xD2, 0xDE);
     let accent_active = Color32::from_rgb(0x00, 0xA5, 0xB0);
     let accent_fg = Color32::from_rgb(0x06, 0x13, 0x17);
 
     let screen = ctx.content_rect();
     let safe_bottom = android_safe_bottom(ctx);
+    let layout = modern_dialog_layout(screen, safe_bottom, 560.0);
 
     Area::new(Id::new("simpan_dl_options_sheet_scrim"))
         .order(Order::Middle)
@@ -764,42 +663,37 @@ pub fn show_download_options_modal(
         action = DownloadOptionsAction::Close;
     }
 
-    let sheet_w = screen.width().clamp(300.0, 520.0);
-    let inner_w = (sheet_w - 32.0).max(268.0);
-    let sheet_corners = CornerRadius {
-        nw: 26,
-        ne: 26,
-        sw: 0,
-        se: 0,
-    };
+    let inner_w = layout.inner_width;
 
     Area::new(Id::new("simpan_dl_options_sheet"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
+        .anchor(layout.anchor, vec2(0.0, 0.0))
         .fade_in(false)
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(sheet_bg)
                 .stroke(Stroke::new(1.0_f32, sheet_rim))
-                .corner_radius(sheet_corners)
+                .corner_radius(layout.corners)
+                .shadow(layout.shadow)
                 .inner_margin(Margin {
                     left: 16,
                     right: 16,
-                    top: 10,
+                    top: layout.top_margin,
                     bottom: 0,
                 })
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // Pegangan geser tengah khas Bottom Sheet modern
-                    let (hrect, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(hrect.center(), vec2(38.0, 4.0)),
-                        CornerRadius::same(2),
-                        Color32::from_rgb(0x4E, 0x56, 0x66),
-                    );
-                    ui.add_space(10.0);
+                    if layout.show_grab_handle {
+                        let (hrect, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(hrect.center(), vec2(38.0, 4.0)),
+                            CornerRadius::same(2),
+                            Color32::from_rgb(0x4E, 0x56, 0x66),
+                        );
+                        ui.add_space(10.0);
+                    }
 
                     let is_playlist_mode = state.playlist.is_some();
                     let is_carousel_mode = !is_playlist_mode && state.carousel_items.len() > 1;
@@ -931,6 +825,11 @@ pub fn show_download_options_modal(
                                 Sense::hover()
                             },
                         );
+                        let thumb_resp = if is_photo_only_media {
+                            thumb_resp.on_hover_cursor(CursorIcon::PointingHand)
+                        } else {
+                            thumb_resp
+                        };
                         ui.painter()
                             .rect_filled(thumb_rect, CornerRadius::same(10), group_bg);
 
@@ -1060,9 +959,12 @@ pub fn show_download_options_modal(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let (hit, cresp) =
                                         ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                                    let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
                                     if ui.is_rect_visible(hit) {
                                         let fill = if cresp.is_pointer_button_down_on() {
                                             tonal_pressed
+                                        } else if cresp.hovered() {
+                                            tonal_hover
                                         } else {
                                             tonal_bg
                                         };
@@ -1071,7 +973,11 @@ pub fn show_download_options_modal(
                                             ui.painter(),
                                             Rect::from_center_size(hit.center(), vec2(14.0, 14.0)),
                                             IconKind::Close,
-                                            text_secondary,
+                                            if cresp.hovered() {
+                                                text_primary
+                                            } else {
+                                                text_secondary
+                                            },
                                         );
                                     }
                                     if cresp.clicked() {
@@ -1167,8 +1073,15 @@ pub fn show_download_options_modal(
 
                     ui.add_space(12.0);
 
-                    // Isi utama terkelompok (gulir vertikal aman di atas navigasi sistem)
-                    let max_scroll_h = (screen.height() - safe_bottom - 260.0).clamp(190.0, 440.0);
+                    // Isi utama terkelompok (gulir vertikal aman dan bebas scrollbar)
+                    let max_scroll_h = (screen.height() - safe_bottom - 260.0).clamp(
+                        190.0,
+                        if cfg!(target_os = "android") {
+                            440.0
+                        } else {
+                            490.0
+                        },
+                    );
 
                     android_smooth_scroll_vertical(
                         ui,
@@ -1236,9 +1149,12 @@ pub fn show_download_options_modal(
 
                         let (cancel_rect, cancel_resp) =
                             ui.allocate_exact_size(vec2(cancel_w, 44.0), Sense::click());
+                        let cancel_resp = cancel_resp.on_hover_cursor(CursorIcon::PointingHand);
                         if ui.is_rect_visible(cancel_rect) {
                             let fill = if cancel_resp.is_pointer_button_down_on() {
                                 tonal_pressed
+                            } else if cancel_resp.hovered() {
+                                tonal_hover
                             } else {
                                 tonal_bg
                             };
@@ -1295,11 +1211,18 @@ pub fn show_download_options_modal(
                                 Sense::hover()
                             },
                         );
+                        let dl_resp = if primary_enabled {
+                            dl_resp.on_hover_cursor(CursorIcon::PointingHand)
+                        } else {
+                            dl_resp
+                        };
                         if ui.is_rect_visible(dl_rect) {
                             let fill = if !primary_enabled {
                                 tonal_bg
                             } else if dl_resp.is_pointer_button_down_on() {
                                 accent_active
+                            } else if dl_resp.hovered() {
+                                accent_hover
                             } else {
                                 accent
                             };
@@ -1336,7 +1259,11 @@ pub fn show_download_options_modal(
                             );
                         }
 
-                        if primary_enabled && dl_resp.clicked() {
+                        let enter_confirm = !cfg!(target_os = "android")
+                            && !ctx.wants_keyboard_input()
+                            && ctx.input(|i| i.key_pressed(Key::Enter));
+
+                        if primary_enabled && (dl_resp.clicked() || enter_confirm) {
                             if is_playlist_mode {
                                 if let Some(playlist) = state.playlist.clone() {
                                     let chosen: Vec<PlaylistEntry> = playlist
@@ -1388,14 +1315,13 @@ pub fn show_download_options_modal(
                         }
                     });
 
-                    ui.add_space((safe_bottom + 14.0).max(20.0));
+                    ui.add_space(layout.bottom_pad);
                 });
         });
 
     action
 }
 
-#[cfg(target_os = "android")]
 fn android_dl_meta_pill(ui: &mut Ui, bg: Color32, fg: Color32, text: &str) {
     Frame::NONE
         .fill(bg)
@@ -1406,7 +1332,6 @@ fn android_dl_meta_pill(ui: &mut Ui, bg: Color32, fg: Color32, text: &str) {
         });
 }
 
-#[cfg(target_os = "android")]
 fn android_dl_action_pill(
     ui: &mut Ui,
     bg: Color32,
@@ -1418,9 +1343,12 @@ fn android_dl_action_pill(
         .painter()
         .layout_no_wrap(text.to_string(), FontId::proportional(11.5), fg);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let fill = if resp.is_pointer_button_down_on() {
             pressed
+        } else if resp.hovered() {
+            Color32::from_rgb(0x2E, 0x35, 0x44)
         } else {
             bg
         };
@@ -1436,7 +1364,6 @@ fn android_dl_action_pill(
     resp
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn show_android_single_sheet_body(
     ui: &mut Ui,
@@ -1513,6 +1440,7 @@ fn show_android_single_sheet_body(
                                 vec2(galley.size().x + 24.0, 36.0),
                                 Sense::click(),
                             );
+                            let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
                             if ui.is_rect_visible(brect) {
                                 let pill_rect = Rect::from_center_size(
                                     brect.center(),
@@ -1520,6 +1448,8 @@ fn show_android_single_sheet_body(
                                 );
                                 let fill = if bresp.is_pointer_button_down_on() {
                                     Color32::from_rgb(0x32, 0x39, 0x48)
+                                } else if bresp.hovered() {
+                                    Color32::from_rgb(0x2D, 0x33, 0x41)
                                 } else {
                                     tonal_bg
                                 };
@@ -1784,6 +1714,7 @@ fn show_android_single_sheet_body(
                     };
                     let (trect, tresp) =
                         ui.allocate_exact_size(vec2(card_inner_w, 38.0), Sense::click());
+                    let tresp = tresp.on_hover_cursor(CursorIcon::PointingHand);
                     if ui.is_rect_visible(trect) {
                         ui.painter().text(
                             pos2(trect.left() + 12.0, trect.center().y),
@@ -1846,7 +1777,6 @@ fn show_android_single_sheet_body(
     }
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn show_android_carousel_sheet_body(
     ui: &mut Ui,
@@ -1968,7 +1898,6 @@ fn show_android_carousel_sheet_body(
         });
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn show_android_playlist_sheet_body(
     ui: &mut Ui,
@@ -2122,11 +2051,14 @@ fn show_android_playlist_sheet_body(
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let (mr, mresp) =
                                 ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                            let mresp = mresp.on_hover_cursor(CursorIcon::PointingHand);
                             ui.painter().circle_filled(
                                 mr.center(),
                                 15.0,
                                 if mresp.is_pointer_button_down_on() {
                                     tonal_pressed
+                                } else if mresp.hovered() {
+                                    Color32::from_rgb(0x2D, 0x33, 0x41)
                                 } else {
                                     tonal_bg
                                 },
@@ -2153,11 +2085,14 @@ fn show_android_playlist_sheet_body(
 
                             let (pr, presp) =
                                 ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                            let presp = presp.on_hover_cursor(CursorIcon::PointingHand);
                             ui.painter().circle_filled(
                                 pr.center(),
                                 15.0,
                                 if presp.is_pointer_button_down_on() {
                                     tonal_pressed
+                                } else if presp.hovered() {
+                                    Color32::from_rgb(0x2D, 0x33, 0x41)
                                 } else {
                                     tonal_bg
                                 },
@@ -2179,7 +2114,6 @@ fn show_android_playlist_sheet_body(
         });
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn paint_android_photo_multi_row(
     ui: &mut Ui,
@@ -2193,6 +2127,7 @@ fn paint_android_photo_multi_row(
     text_secondary: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         if checked {
             ui.painter()
@@ -2203,7 +2138,7 @@ fn paint_android_photo_multi_row(
                 Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
                 StrokeKind::Inside,
             );
-        } else if resp.is_pointer_button_down_on() {
+        } else if resp.is_pointer_button_down_on() || resp.hovered() {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(11),
@@ -2263,7 +2198,6 @@ fn paint_android_photo_multi_row(
     resp
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn paint_android_format_row(
     ui: &mut Ui,
@@ -2277,6 +2211,7 @@ fn paint_android_format_row(
     text_secondary: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         if selected {
             ui.painter()
@@ -2290,7 +2225,7 @@ fn paint_android_format_row(
             let check_rect =
                 Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(14.0, 14.0));
             paint_icon(ui.painter(), check_rect, IconKind::Check, accent);
-        } else if resp.is_pointer_button_down_on() {
+        } else if resp.is_pointer_button_down_on() || resp.hovered() {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(11),
@@ -2328,7 +2263,6 @@ fn paint_android_format_row(
     resp
 }
 
-#[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 fn android_dl_choice_chip(
     ui: &mut Ui,
@@ -2345,12 +2279,16 @@ fn android_dl_choice_chip(
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(13.0), fg);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(11),
-            if active { active_bg } else { tonal_bg },
-        );
+        let bg = if active {
+            active_bg
+        } else if resp.hovered() {
+            Color32::from_rgb(0x2D, 0x33, 0x41)
+        } else {
+            tonal_bg
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
         if active {
             ui.painter().rect_stroke(
                 rect,
@@ -2368,1267 +2306,6 @@ fn android_dl_choice_chip(
         );
     }
     resp
-}
-
-/// Merender modal pemilihan kualitas terstruktur bergaya bersih (Video · Audio · Subtitle).
-#[cfg(not(target_os = "android"))]
-pub fn show_download_options_modal(
-    ctx: &Context,
-    palette: &SimpanPalette,
-    state: &mut DownloadOptionsState,
-    thumbnails: &mut ThumbnailCache,
-    proxy_url: Option<&str>,
-    runtime: &tokio::runtime::Handle,
-) -> DownloadOptionsAction {
-    if !state.open || (state.media.is_none() && state.playlist.is_none()) {
-        return DownloadOptionsAction::None;
-    }
-
-    let mut action = DownloadOptionsAction::None;
-
-    let frame = modal_frame(palette)
-        .corner_radius(CornerRadius::same(if cfg!(target_os = "android") {
-            20
-        } else {
-            12
-        }))
-        .inner_margin(Margin::ZERO);
-
-    let modal_resp = Modal::new(Id::new("simpan_download_options_modal"))
-        .backdrop_color(palette.backdrop)
-        .frame(frame)
-        .show(ctx, |ui| {
-            let max_w = if cfg!(target_os = "android") {
-                (ctx.content_rect().width() - 32.0).clamp(292.0, 440.0)
-            } else {
-                (ctx.content_rect().width() - 24.0).clamp(300.0, 620.0)
-            };
-            ui.set_width(max_w);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-            let is_playlist_mode = state.playlist.is_some();
-            let is_carousel_mode = !is_playlist_mode && state.carousel_items.len() > 1;
-
-            // 1. Header media (thumbnail kiri + kreator/judul + pil durasi & TONTON + tombol tutup bundar)
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 18,
-                    right: 16,
-                    top: 16,
-                    bottom: 14,
-                })
-                .show(ui, |ui| {
-                    ui.set_width(max_w - 34.0);
-                    show_clean_media_header(
-                        ui,
-                        palette,
-                        state,
-                        is_playlist_mode,
-                        thumbnails,
-                        proxy_url,
-                        runtime,
-                        &mut action,
-                    );
-                });
-
-            paint_full_divider(ui, max_w, palette.border);
-
-            if is_playlist_mode {
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(18, 14))
-                    .show(ui, |ui| {
-                        ui.set_width(max_w - 36.0);
-                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        show_playlist_picker(ui, palette, state, &mut action);
-                    });
-            } else if is_carousel_mode {
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(18, 14))
-                    .show(ui, |ui| {
-                        ui.set_width(max_w - 36.0);
-                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        show_carousel_picker(ui, palette, state, &mut action);
-                    });
-            } else {
-                show_single_media_structured_view(ui, max_w, palette, state, &mut action);
-            }
-        });
-
-    if modal_resp.should_close() && matches!(action, DownloadOptionsAction::None) {
-        action = DownloadOptionsAction::Close;
-    }
-
-    action
-}
-
-#[cfg(not(target_os = "android"))]
-fn paint_full_divider(ui: &mut Ui, width: f32, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
-    ui.painter().line_segment(
-        [
-            pos2(rect.left(), rect.center().y),
-            pos2(rect.right(), rect.center().y),
-        ],
-        Stroke::new(1.0_f32, color),
-    );
-}
-
-#[cfg(not(target_os = "android"))]
-#[allow(clippy::too_many_arguments)]
-fn show_clean_media_header(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    state: &mut DownloadOptionsState,
-    is_playlist_mode: bool,
-    thumbnails: &mut ThumbnailCache,
-    proxy_url: Option<&str>,
-    runtime: &tokio::runtime::Handle,
-    action: &mut DownloadOptionsAction,
-) {
-    ui.horizontal_top(|ui| {
-        let compact_modal = ui.available_width() < 420.0;
-        ui.spacing_mut().item_spacing.x = if compact_modal { 10.0 } else { 14.0 };
-
-        // Thumbnail 16:9 proporsional di sisi kiri (responsif pada ponsel, tetap 166×96 di desktop)
-        let (thumb_w, thumb_h) = if compact_modal {
-            (108.0_f32, 62.0_f32)
-        } else {
-            (166.0_f32, 96.0_f32)
-        };
-        let (thumb_rect, _) = ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::hover());
-        ui.painter()
-            .rect_filled(thumb_rect, CornerRadius::same(6), palette.surface_subtle);
-
-        let thumb_url = state
-            .media
-            .as_ref()
-            .and_then(|m| m.thumbnail_url.as_deref())
-            .or_else(|| {
-                state
-                    .playlist
-                    .as_ref()
-                    .and_then(|pl| pl.entries.iter().find_map(|e| e.thumbnail_url.as_deref()))
-            });
-
-        if let Some(handle) =
-            thumb_url.and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()))
-        {
-            let uv = cover_uv_rect(handle.size(), thumb_w, thumb_h);
-            ui.painter().add(egui::Shape::Rect(
-                RectShape::filled(thumb_rect, CornerRadius::same(6), egui::Color32::WHITE)
-                    .with_texture(handle.id(), uv),
-            ));
-        } else {
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(thumb_rect.center(), vec2(26.0, 26.0)),
-                IconKind::Film,
-                palette.text_muted,
-            );
-        }
-        ui.painter().rect_stroke(
-            thumb_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0_f32, palette.border),
-            StrokeKind::Inside,
-        );
-
-        // Kolom kanan: Kreator/Platform + Judul + tombol tutup bundar + baris pil durasi & TONTON
-        let right_w = ui.available_width().max(180.0);
-        ui.vertical(|ui| {
-            ui.set_width(right_w);
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-
-            // Baris atas: Kreator/Platform di kiri + tombol tutup bundar kanan atas
-            ui.horizontal(|ui| {
-                let meta_w = (right_w - 34.0).max(120.0);
-                ui.allocate_ui_with_layout(
-                    vec2(meta_w, 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let platform = state
-                            .media
-                            .as_ref()
-                            .map(|m| m.platform)
-                            .or_else(|| state.parsed_url.as_ref().map(|p| p.platform))
-                            .unwrap_or(Platform::YouTube);
-                        let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_r.center(),
-                            4.0,
-                            palette.platform_color(platform),
-                        );
-
-                        let author_line = if let Some(pl) = &state.playlist {
-                            pl.uploader
-                                .clone()
-                                .unwrap_or_else(|| format!("Playlist {}", platform.display_name()))
-                        } else if let Some(media) = &state.media {
-                            match media.uploader.as_deref() {
-                                Some(up) => format!("{up} · {}", platform.display_name()),
-                                None => platform.display_name().to_string(),
-                            }
-                        } else {
-                            platform.display_name().to_string()
-                        };
-
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(author_line)
-                                    .size(12.0)
-                                    .color(palette.text_muted),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if close_circle_button(ui, palette, 26.0, "Tutup (Esc)").clicked() {
-                        *action = DownloadOptionsAction::Close;
-                    }
-                });
-            });
-
-            // Judul tebal
-            let title = if let Some(pl) = &state.playlist {
-                pl.title.as_str()
-            } else if let Some(media) = &state.media {
-                media.title.as_str()
-            } else {
-                "Media"
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .size(14.5)
-                        .strong()
-                        .color(palette.text_primary),
-                )
-                .wrap(),
-            )
-            .on_hover_text(title);
-
-            // Baris pil ringkas: Durasi (`00:34`), tombol `TONTON`, dan `PLAYLIST` bila ada
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-
-                if let Some(pl) = &state.playlist {
-                    info_chip(
-                        ui,
-                        palette,
-                        IconKind::Film,
-                        &format!("{} / {} video", pl.available_count, pl.total_count),
-                    );
-                } else if let Some(media) = &state.media {
-                    if let Some(dur) = format_duration(media.duration_seconds) {
-                        info_chip(ui, palette, IconKind::Clock, &dur);
-                    }
-
-                    if clickable_chip(
-                        ui,
-                        palette,
-                        IconKind::WatchScreen,
-                        "TONTON",
-                        "Buka tautan video di browser",
-                    )
-                    .clicked()
-                    {
-                        *action = DownloadOptionsAction::WatchInBrowser(media.url.clone());
-                    }
-                }
-
-                let can_load_playlist = !is_playlist_mode
-                    && state
-                        .parsed_url
-                        .as_ref()
-                        .is_some_and(|p| p.platform == Platform::YouTube && p.has_playlist);
-
-                if can_load_playlist {
-                    let lbl = if state.is_loading_playlist {
-                        "Memuat..."
-                    } else {
-                        "PLAYLIST"
-                    };
-                    if !state.is_loading_playlist
-                        && clickable_chip(
-                            ui,
-                            palette,
-                            IconKind::BatchList,
-                            lbl,
-                            "Muat seluruh video di playlist ini",
-                        )
-                        .clicked()
-                    {
-                        *action = DownloadOptionsAction::LoadFullPlaylist;
-                    }
-                }
-            });
-        });
-    });
-}
-
-#[cfg(not(target_os = "android"))]
-fn info_chip(ui: &mut Ui, palette: &SimpanPalette, icon: IconKind, label: &str) {
-    Frame::NONE
-        .fill(palette.surface_subtle)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (r, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                paint_icon(ui.painter(), r, icon, palette.text_secondary);
-                ui.label(
-                    RichText::new(label)
-                        .size(12.0)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-            });
-        });
-}
-
-#[cfg(not(target_os = "android"))]
-fn clickable_chip(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    icon: IconKind,
-    label: &str,
-    tooltip: &str,
-) -> egui::Response {
-    let resp = Frame::NONE
-        .fill(palette.surface_subtle)
-        .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (r, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                paint_icon(ui.painter(), r, icon, palette.text_secondary);
-                ui.label(
-                    RichText::new(label)
-                        .size(11.5)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-            });
-        })
-        .response
-        .interact(Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip);
-
-    if resp.hovered() {
-        ui.painter().rect_stroke(
-            resp.rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0_f32, palette.accent),
-            StrokeKind::Inside,
-        );
-    }
-
-    resp
-}
-
-#[cfg(not(target_os = "android"))]
-fn show_single_media_structured_view(
-    ui: &mut Ui,
-    max_w: f32,
-    palette: &SimpanPalette,
-    state: &mut DownloadOptionsState,
-    action: &mut DownloadOptionsAction,
-) {
-    // Navigasi keyboard halus (ArrowUp / ArrowDown / Enter) saat kotak pencarian tidak fokus
-    let no_text_focus = !ui.ctx().wants_keyboard_input();
-    if no_text_focus {
-        let keys = state.visible_keys();
-        if !keys.is_empty() {
-            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                let next_idx = state
-                    .selected
-                    .and_then(|s| keys.iter().position(|&k| k == s))
-                    .map(|idx| (idx + 1) % keys.len())
-                    .unwrap_or(0);
-                state.selected = Some(keys[next_idx]);
-            } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                let prev_idx = state
-                    .selected
-                    .and_then(|s| keys.iter().position(|&k| k == s))
-                    .map(|idx| if idx == 0 { keys.len() - 1 } else { idx - 1 })
-                    .unwrap_or(0);
-                state.selected = Some(keys[prev_idx]);
-            } else if ui.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some(choice) = state.selected.and_then(|k| state.build_choice_for_key(k)) {
-                    *action = DownloadOptionsAction::SelectSingle(Box::new(choice));
-                    return;
-                }
-            }
-        }
-    }
-
-    let inner_w = max_w - 36.0;
-
-    Frame::NONE
-        .inner_margin(Margin {
-            left: 18,
-            right: 18,
-            top: 14,
-            bottom: 14,
-        })
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
-
-            // 2. Bar ringkasan pilihan aktif + tombol primer SIMPAN (persis gaya YTDown)
-            let (summary_icon, summary_text, summary_tag) = state.summary_for_selected();
-            let btn_w = 114.0;
-            let bar_h = 38.0;
-            let summary_w = (inner_w - btn_w - 10.0).max(200.0);
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-
-                let (sum_rect, _) = ui.allocate_exact_size(vec2(summary_w, bar_h), Sense::hover());
-                let box_bg = if palette.mode == crate::ui::theme::ThemeMode::Dark {
-                    palette.bg_canvas
-                } else {
-                    palette.surface_subtle
-                };
-                ui.painter()
-                    .rect_filled(sum_rect, CornerRadius::same(8), box_bg);
-                ui.painter().rect_stroke(
-                    sum_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0_f32, palette.border_input),
-                    StrokeKind::Inside,
-                );
-
-                let icon_rect = Rect::from_center_size(
-                    pos2(sum_rect.left() + 20.0, sum_rect.center().y),
-                    vec2(15.0, 15.0),
-                );
-                paint_icon(ui.painter(), icon_rect, summary_icon, palette.accent);
-
-                let text_right_limit = if summary_tag.is_some() {
-                    sum_rect.right() - 88.0
-                } else {
-                    sum_rect.right() - 12.0
-                };
-                let text_clip = Rect::from_min_max(
-                    pos2(sum_rect.left() + 34.0, sum_rect.top()),
-                    pos2(text_right_limit.max(sum_rect.left() + 80.0), sum_rect.bottom()),
-                );
-                ui.painter().with_clip_rect(text_clip).text(
-                    pos2(sum_rect.left() + 36.0, sum_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &summary_text,
-                    FontId::proportional(13.5),
-                    palette.text_primary,
-                );
-
-                if let Some(tag) = summary_tag {
-                    ui.painter().text(
-                        pos2(sum_rect.right() - 12.0, sum_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        tag,
-                        FontId::proportional(11.5),
-                        palette.text_muted,
-                    );
-                }
-
-                let can_download = state.selected.is_some();
-                if primary_action_button(
-                    ui,
-                    palette,
-                    IconKind::DownloadTray,
-                    "SIMPAN",
-                    btn_w,
-                    bar_h,
-                    can_download,
-                    None,
-                )
-                .clicked()
-                {
-                    if let Some(choice) = state.selected.and_then(|k| state.build_choice_for_key(k))
-                    {
-                        *action = DownloadOptionsAction::SelectSingle(Box::new(choice));
-                    }
-                }
-            });
-
-            // 3. Kotak daftar terstruktur: Video · Audio · Subtitle
-            let list_bg = if palette.mode == crate::ui::theme::ThemeMode::Dark {
-                palette.bg_canvas
-            } else {
-                palette.surface_subtle
-            };
-
-            let scroll_max_h = (ui.ctx().content_rect().height() - 295.0).clamp(260.0, 410.0);
-            let extra_sub_rows = if state.show_extra_subtitles {
-                state.catalog.extra_subtitles.len().min(6) + 2
-            } else {
-                usize::from(!state.catalog.extra_subtitles.is_empty())
-            };
-            let total_rows = state.catalog.videos.len()
-                + state.catalog.audios.len()
-                + state.catalog.primary_subtitles.len()
-                + extra_sub_rows;
-            let section_count = usize::from(!state.catalog.videos.is_empty())
-                + usize::from(!state.catalog.audios.is_empty())
-                + usize::from(
-                    !state.catalog.primary_subtitles.is_empty()
-                        || !state.catalog.extra_subtitles.is_empty(),
-                );
-            let desired_h = ((total_rows as f32 * 37.0) + (section_count as f32 * 30.0) + 18.0)
-                .clamp(120.0, scroll_max_h);
-
-            Frame::NONE
-                .fill(list_bg)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(8, 8))
-                .show(ui, |ui| {
-                    let list_inner_w = (inner_w - 18.0).max(200.0);
-                    ui.set_width(list_inner_w);
-
-                    ScrollArea::vertical()
-                        .id_salt("simpan_structured_quality_scroll")
-                        .min_scrolled_height(desired_h)
-                        .max_height(scroll_max_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let row_w = (ui.available_width() - 4.0).max(180.0);
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-
-                            let mut rendered_any_section = false;
-                            let mut trigger_download: Option<SelectedOptionKey> = None;
-
-                            // --- BAGIAN 1: VIDEO ---
-                            if !state.catalog.videos.is_empty() {
-                                rendered_any_section = true;
-                                paint_section_header(ui, palette, "Video");
-
-                                for idx in 0..state.catalog.videos.len() {
-                                    let key = SelectedOptionKey::Video(idx);
-                                    let is_selected = state.selected == Some(key);
-                                    let opt = &state.catalog.videos[idx];
-                                    let main_text = format_video_row_text(
-                                        &opt.resolution_label,
-                                        &opt.container_label,
-                                        opt.estimated_filesize_bytes,
-                                    );
-
-                                    let mut tip_parts = Vec::new();
-                                    if let Some(dim) = &opt.dimensions {
-                                        tip_parts.push(dim.clone());
-                                    }
-                                    if let Some(codec) = &opt.codec_hint {
-                                        tip_parts.push(codec.clone());
-                                    }
-                                    tip_parts.push("Klik 2× untuk langsung unduh".to_string());
-                                    let tooltip = tip_parts.join(" · ");
-
-                                    let resp = paint_structured_row(
-                                        ui,
-                                        palette,
-                                        row_w,
-                                        is_selected,
-                                        &main_text,
-                                        opt.quality_tag.as_deref(),
-                                        Some(&tooltip),
-                                    );
-                                    if resp.double_clicked() {
-                                        state.selected = Some(key);
-                                        trigger_download = Some(key);
-                                    } else if resp.clicked() {
-                                        state.selected = Some(key);
-                                    }
-                                }
-                            }
-
-                            // --- BAGIAN 2: AUDIO ---
-                            if !state.catalog.audios.is_empty() {
-                                if rendered_any_section {
-                                    paint_section_divider(ui, row_w, palette.border);
-                                }
-                                rendered_any_section = true;
-                                paint_section_header(ui, palette, "Audio");
-
-                                for idx in 0..state.catalog.audios.len() {
-                                    let key = SelectedOptionKey::Audio(idx);
-                                    let is_selected = state.selected == Some(key);
-                                    let opt = &state.catalog.audios[idx];
-                                    let main_text = format_audio_row_text(
-                                        &opt.format_label,
-                                        &opt.bitrate_label,
-                                        opt.estimated_filesize_bytes,
-                                    );
-                                    let tooltip = if opt.preset == DownloadQualityPreset::AudioMp3 {
-                                        "Ekstraksi audio MP3 VBR terbaik via FFmpeg · Klik 2× untuk langsung unduh"
-                                    } else {
-                                        "Audio M4A (AAC) asli kualitas tinggi · Klik 2× untuk langsung unduh"
-                                    };
-
-                                    let resp = paint_structured_row(
-                                        ui,
-                                        palette,
-                                        row_w,
-                                        is_selected,
-                                        &main_text,
-                                        opt.quality_tag.as_deref(),
-                                        Some(tooltip),
-                                    );
-                                    if resp.double_clicked() {
-                                        state.selected = Some(key);
-                                        trigger_download = Some(key);
-                                    } else if resp.clicked() {
-                                        state.selected = Some(key);
-                                    }
-                                }
-                            }
-
-                            // --- BAGIAN 3: SUBTITLE ---
-                            let has_subs = !state.catalog.primary_subtitles.is_empty()
-                                || !state.catalog.extra_subtitles.is_empty();
-                            if has_subs {
-                                if rendered_any_section {
-                                    paint_section_divider(ui, row_w, palette.border);
-                                }
-                                paint_section_header(ui, palette, "Subtitle");
-
-                                for idx in 0..state.catalog.primary_subtitles.len() {
-                                    let key = SelectedOptionKey::PrimarySubtitle(idx);
-                                    let is_selected = state.selected == Some(key);
-                                    let sub = &state.catalog.primary_subtitles[idx];
-                                    let main_text = format!("{}  ·  SRT", sub.label);
-                                    let tag = if sub.is_auto_generated {
-                                        "Otomatis"
-                                    } else {
-                                        "Manual"
-                                    };
-                                    let tooltip = format!(
-                                        "Unduh berkas subtitle .SRT ({}) · Klik 2× untuk langsung unduh",
-                                        sub.lang
-                                    );
-
-                                    let resp = paint_structured_row(
-                                        ui,
-                                        palette,
-                                        row_w,
-                                        is_selected,
-                                        &main_text,
-                                        Some(tag),
-                                        Some(&tooltip),
-                                    );
-                                    if resp.double_clicked() {
-                                        state.selected = Some(key);
-                                        trigger_download = Some(key);
-                                    } else if resp.clicked() {
-                                        state.selected = Some(key);
-                                    }
-                                }
-
-                                if !state.catalog.extra_subtitles.is_empty() {
-                                    let extra_count = state.catalog.extra_subtitles.len();
-                                    let toggle_text = if state.show_extra_subtitles {
-                                        "− Sembunyikan bahasa lainnya".to_string()
-                                    } else {
-                                        format!("+ Tampilkan {extra_count} bahasa lainnya")
-                                    };
-
-                                    let (trect, tresp) = ui.allocate_exact_size(
-                                        vec2(row_w, 30.0),
-                                        Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(trect) {
-                                        if tresp.hovered() {
-                                            ui.painter().rect_filled(
-                                                trect,
-                                                CornerRadius::same(6),
-                                                palette.surface_hover.gamma_multiply(0.55),
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            pos2(trect.left() + 30.0, trect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            &toggle_text,
-                                            FontId::proportional(12.0),
-                                            palette.accent,
-                                        );
-                                    }
-                                    if tresp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        state.show_extra_subtitles = !state.show_extra_subtitles;
-                                        if !state.show_extra_subtitles {
-                                            state.subtitle_filter.clear();
-                                        }
-                                    }
-
-                                    if state.show_extra_subtitles {
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(28.0);
-                                            ui.add(
-                                                TextEdit::singleline(&mut state.subtitle_filter)
-                                                    .hint_text("Cari bahasa subtitle...")
-                                                    .desired_width((row_w - 40.0).max(140.0)),
-                                            );
-                                        });
-                                        ui.add_space(4.0);
-
-                                        let needle =
-                                            state.subtitle_filter.trim().to_ascii_lowercase();
-                                        for idx in 0..state.catalog.extra_subtitles.len() {
-                                            let sub = &state.catalog.extra_subtitles[idx];
-                                            if !needle.is_empty()
-                                                && !sub
-                                                    .label
-                                                    .to_ascii_lowercase()
-                                                    .contains(&needle)
-                                                && !sub
-                                                    .lang
-                                                    .to_ascii_lowercase()
-                                                    .contains(&needle)
-                                            {
-                                                continue;
-                                            }
-                                            let key = SelectedOptionKey::ExtraSubtitle(idx);
-                                            let is_selected = state.selected == Some(key);
-                                            let main_text = format!("{}  ·  SRT", sub.label);
-                                            let tag = if sub.is_auto_generated {
-                                                "Otomatis"
-                                            } else {
-                                                "Manual"
-                                            };
-                                            let resp = paint_structured_row(
-                                                ui,
-                                                palette,
-                                                row_w,
-                                                is_selected,
-                                                &main_text,
-                                                Some(tag),
-                                                None,
-                                            );
-                                            if resp.double_clicked() {
-                                                state.selected = Some(key);
-                                                trigger_download = Some(key);
-                                            } else if resp.clicked() {
-                                                state.selected = Some(key);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(key) = trigger_download {
-                                if let Some(choice) = state.build_choice_for_key(key) {
-                                    *action = DownloadOptionsAction::SelectSingle(Box::new(choice));
-                                }
-                            }
-                        });
-                });
-
-            // 4. Baris bawah ringkas: opsi sertakan subtitle di video (hanya jika Video terpilih & ada subtitle) + petunjuk singkat
-            let video_selected = matches!(state.selected, Some(SelectedOptionKey::Video(_)));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-
-                if video_selected {
-                    if let Some(media) = &state.media {
-                        if !media.subtitles.is_empty() {
-                            ui.label(
-                                RichText::new("Subtitle video:")
-                                    .size(12.0)
-                                    .color(palette.text_muted),
-                            );
-                            ComboBox::from_id_salt("dl_opt_sub_mode_structured")
-                                .selected_text(match state.subtitle_mode {
-                                    SubtitleDownloadMode::None => "Tidak",
-                                    SubtitleDownloadMode::SrtFile => "Simpan .SRT",
-                                    SubtitleDownloadMode::Embed => "Tanam di video",
-                                })
-                                .width(114.0)
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        SubtitleDownloadMode::None,
-                                        SubtitleDownloadMode::SrtFile,
-                                        SubtitleDownloadMode::Embed,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut state.subtitle_mode,
-                                            mode,
-                                            format_subtitle_mode_label(mode),
-                                        );
-                                    }
-                                });
-
-                            if state.subtitle_mode != SubtitleDownloadMode::None {
-                                let selected_lang_lbl = media
-                                    .subtitles
-                                    .iter()
-                                    .find(|s| s.lang == state.subtitle_lang)
-                                    .map(|s| s.lang.clone())
-                                    .unwrap_or_else(|| state.subtitle_lang.clone());
-                                ComboBox::from_id_salt("dl_opt_sub_lang_structured")
-                                    .selected_text(selected_lang_lbl)
-                                    .width(68.0)
-                                    .show_ui(ui, |ui| {
-                                        for sub in media.subtitles.iter().take(40) {
-                                            let lbl = format!(
-                                                "{} ({}){}",
-                                                sub.label,
-                                                sub.lang,
-                                                if sub.is_auto_generated {
-                                                    " · Auto"
-                                                } else {
-                                                    ""
-                                                }
-                                            );
-                                            ui.selectable_value(
-                                                &mut state.subtitle_lang,
-                                                sub.lang.clone(),
-                                                lbl,
-                                            );
-                                        }
-                                    });
-                            }
-                        }
-                    }
-                }
-
-                #[cfg(not(target_os = "android"))]
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Klik 2× atau Enter untuk unduh")
-                            .size(11.5)
-                            .color(palette.text_muted),
-                    );
-                });
-            });
-        });
-}
-
-#[cfg(not(target_os = "android"))]
-fn paint_section_header(ui: &mut Ui, palette: &SimpanPalette, title: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().text(
-            pos2(rect.left() + 10.0, rect.center().y + 1.0),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(11.5),
-            palette.text_muted,
-        );
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn paint_section_divider(ui: &mut Ui, width: f32, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 11.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().line_segment(
-            [
-                pos2(rect.left() + 8.0, rect.center().y),
-                pos2(rect.right() - 8.0, rect.center().y),
-            ],
-            Stroke::new(1.0_f32, color.gamma_multiply(0.85)),
-        );
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn paint_structured_row(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    width: f32,
-    selected: bool,
-    primary_text: &str,
-    right_tag: Option<&str>,
-    tooltip: Option<&str>,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 35.0), Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        if selected {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), palette.accent_soft);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(7),
-                palette.surface_hover.gamma_multiply(0.65),
-            );
-        }
-
-        // Slot centang di sisi kiri (20px) agar seluruh teks sejajar rapi secara vertikal
-        if selected {
-            let check_rect =
-                Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(13.0, 13.0));
-            paint_icon(ui.painter(), check_rect, IconKind::Check, palette.accent);
-        }
-
-        let text_color = if selected {
-            palette.accent
-        } else {
-            palette.text_primary
-        };
-
-        let text_right_limit = if right_tag.is_some() {
-            rect.right() - 96.0
-        } else {
-            rect.right() - 16.0
-        };
-        let text_clip = Rect::from_min_max(
-            pos2(rect.left() + 30.0, rect.top()),
-            pos2(text_right_limit.max(rect.left() + 80.0), rect.bottom()),
-        );
-        ui.painter().with_clip_rect(text_clip).text(
-            pos2(rect.left() + 32.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            primary_text,
-            FontId::proportional(13.5),
-            text_color,
-        );
-
-        if let Some(tag) = right_tag {
-            let tag_color = if selected {
-                palette.accent
-            } else {
-                palette.text_muted
-            };
-            ui.painter().text(
-                pos2(rect.right() - 16.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                tag,
-                FontId::proportional(11.5),
-                tag_color,
-            );
-        }
-    }
-
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if let Some(tip) = tooltip {
-        resp.on_hover_text(tip)
-    } else {
-        resp
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn show_carousel_picker(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    state: &mut DownloadOptionsState,
-    action: &mut DownloadOptionsAction,
-) {
-    let total = state.carousel_items.len();
-    let selected_count = state.selected_carousel_indexes.len();
-
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{selected_count} dari {total} klip dipilih"))
-                .size(12.5)
-                .color(palette.text_muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let toggle_label = if selected_count == total {
-                "Batal pilih semua"
-            } else {
-                "Pilih semua"
-            };
-            if secondary_button(ui, palette, toggle_label, true).clicked() {
-                if selected_count == total {
-                    state.selected_carousel_indexes.clear();
-                } else {
-                    state.selected_carousel_indexes =
-                        state.carousel_items.iter().map(|c| c.index).collect();
-                }
-            }
-        });
-    });
-
-    ScrollArea::vertical()
-        .max_height(260.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            for item in &state.carousel_items {
-                let mut checked = state.selected_carousel_indexes.contains(&item.index);
-                subtle_box_frame(palette)
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    state.selected_carousel_indexes.insert(item.index);
-                                } else {
-                                    state.selected_carousel_indexes.remove(&item.index);
-                                }
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("#{} {}", item.index, item.title))
-                                        .size(13.0)
-                                        .color(palette.text_primary),
-                                )
-                                .truncate(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some(dur) = format_duration(item.duration_seconds) {
-                                    ui.label(
-                                        RichText::new(dur).size(11.5).color(palette.text_muted),
-                                    );
-                                }
-                                if let Some(res) = &item.resolution {
-                                    ui.label(
-                                        RichText::new(res)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.text_secondary),
-                                    );
-                                }
-                            });
-                        });
-                    });
-            }
-        });
-
-    show_multi_preset_selector(ui, palette, "carousel_preset", &mut state.multi_preset);
-
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let count = state.selected_carousel_indexes.len();
-            if primary_action_button(
-                ui,
-                palette,
-                IconKind::DownloadTray,
-                &format!("Simpan {count} item"),
-                136.0,
-                34.0,
-                count > 0,
-                None,
-            )
-            .clicked()
-            {
-                let chosen: Vec<CarouselMediaItem> = state
-                    .carousel_items
-                    .iter()
-                    .filter(|c| state.selected_carousel_indexes.contains(&c.index))
-                    .cloned()
-                    .collect();
-                *action = DownloadOptionsAction::SelectCarousel {
-                    items: chosen,
-                    preset: state.multi_preset.to_preset(),
-                };
-            }
-            if secondary_button(ui, palette, "Batal", true).clicked() {
-                *action = DownloadOptionsAction::Close;
-            }
-        });
-    });
-}
-
-#[cfg(not(target_os = "android"))]
-fn show_playlist_picker(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    state: &mut DownloadOptionsState,
-    action: &mut DownloadOptionsAction,
-) {
-    let Some(playlist) = state.playlist.clone() else {
-        return;
-    };
-
-    ui.horizontal(|ui| {
-        let search_w = (ui.available_width() - 140.0).max(150.0);
-        ui.add(
-            TextEdit::singleline(&mut state.playlist_filter)
-                .hint_text("Saring judul video playlist...")
-                .desired_width(search_w),
-        );
-
-        let all_selected = state.selected_playlist_ids.len() == playlist.available_count
-            && playlist.available_count > 0;
-        let toggle_lbl = if all_selected {
-            "Batal pilih semua"
-        } else {
-            "Pilih semua"
-        };
-        if secondary_button(ui, palette, toggle_lbl, playlist.available_count > 0).clicked() {
-            if all_selected {
-                state.selected_playlist_ids.clear();
-            } else {
-                state.selected_playlist_ids = playlist
-                    .entries
-                    .iter()
-                    .filter(|e| e.is_available)
-                    .map(|e| e.id.clone())
-                    .collect();
-            }
-        }
-    });
-
-    let needle = state.playlist_filter.trim().to_lowercase();
-
-    ScrollArea::vertical()
-        .max_height(260.0)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            for entry in &playlist.entries {
-                if !needle.is_empty() && !entry.title.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                let mut checked = state.selected_playlist_ids.contains(&entry.id);
-                subtle_box_frame(palette)
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let cb = ui.add_enabled(
-                                entry.is_available,
-                                egui::Checkbox::without_text(&mut checked),
-                            );
-                            if cb.changed() {
-                                if checked {
-                                    state.selected_playlist_ids.insert(entry.id.clone());
-                                } else {
-                                    state.selected_playlist_ids.remove(&entry.id);
-                                }
-                            }
-                            let text_col = if entry.is_available {
-                                palette.text_primary
-                            } else {
-                                palette.text_muted
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{}. {}", entry.index, entry.title))
-                                        .size(12.5)
-                                        .color(text_col),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&entry.title);
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if let Some(dur) = format_duration(entry.duration_seconds) {
-                                    ui.label(
-                                        RichText::new(dur).size(11.5).color(palette.text_muted),
-                                    );
-                                }
-                            });
-                        });
-                    });
-            }
-        });
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Preset:")
-                    .size(13.0)
-                    .color(palette.text_secondary),
-            );
-            ComboBox::from_id_salt("playlist_preset")
-                .selected_text(state.multi_preset.label())
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for opt in MultiPresetKey::ALL {
-                        ui.selectable_value(&mut state.multi_preset, opt, opt.label());
-                    }
-                });
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Paralel:")
-                    .size(13.0)
-                    .color(palette.text_secondary),
-            );
-            let selected_lbl = match state.playlist_concurrency {
-                1 => "1 video (Fokus maks)".to_string(),
-                n => format!("{n} video sekaligus"),
-            };
-            ComboBox::from_id_salt("playlist_concurrency")
-                .selected_text(selected_lbl)
-                .width(162.0)
-                .show_ui(ui, |ui| {
-                    for n in [1usize, 2, 3, 4, 6] {
-                        let lbl = match n {
-                            1 => "1 video (Fokus 100% ISP)".to_string(),
-                            6 => "6 video (Fiber 200+ Mbps)".to_string(),
-                            _ => format!("{n} video sekaligus"),
-                        };
-                        ui.selectable_value(&mut state.playlist_concurrency, n, lbl);
-                    }
-                });
-        });
-    });
-
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let count = state.selected_playlist_ids.len();
-            if primary_action_button(
-                ui,
-                palette,
-                IconKind::DownloadTray,
-                &format!("Simpan {count} video"),
-                142.0,
-                34.0,
-                count > 0,
-                None,
-            )
-            .clicked()
-            {
-                let chosen: Vec<PlaylistEntry> = playlist
-                    .entries
-                    .into_iter()
-                    .filter(|e| e.is_available && state.selected_playlist_ids.contains(&e.id))
-                    .collect();
-                *action = DownloadOptionsAction::SelectPlaylist {
-                    entries: chosen,
-                    preset: state.multi_preset.to_preset(),
-                    concurrency: state.playlist_concurrency,
-                };
-            }
-            if secondary_button(ui, palette, "Batal", true).clicked() {
-                *action = DownloadOptionsAction::Close;
-            }
-        });
-    });
-}
-
-#[cfg(not(target_os = "android"))]
-fn show_multi_preset_selector(
-    ui: &mut Ui,
-    palette: &SimpanPalette,
-    id_salt: &str,
-    selected: &mut MultiPresetKey,
-) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Preset kualitas:")
-                .size(13.0)
-                .color(palette.text_secondary),
-        );
-        ComboBox::from_id_salt(id_salt)
-            .selected_text(selected.label())
-            .width(210.0)
-            .show_ui(ui, |ui| {
-                for opt in MultiPresetKey::ALL {
-                    ui.selectable_value(selected, opt, opt.label());
-                }
-            });
-    });
 }
 
 #[cfg(test)]

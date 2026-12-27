@@ -2,7 +2,6 @@
 
 #[cfg(target_os = "android")]
 pub mod android_software;
-#[cfg(any(target_os = "android", test))]
 pub mod android_ui;
 pub mod app;
 pub mod components;
