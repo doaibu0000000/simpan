@@ -73,7 +73,7 @@ mod imp {
     use std::sync::OnceLock;
 
     use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
-    use jni::{JNIEnv, JavaVM};
+    use jni::{AttachGuard, JNIEnv, JavaVM};
 
     use super::{extract_first_http_url, mime_type_for_extension, AndroidWindowInsets};
     use crate::core::filesystem::finalize_unique_temp_file;
@@ -94,6 +94,17 @@ mod imp {
     unsafe impl Sync for AndroidRuntime {}
 
     static ANDROID_RUNTIME: OnceLock<AndroidRuntime> = OnceLock::new();
+
+    /// Menjaga thread worker tetap terhubung ke JVM selama pemutaran berlangsung agar
+    /// pemanggilan JNI `AudioTrack` berjalan instan tanpa alokasi `java.lang.Thread`
+    /// berulang pada setiap chunk PCM.
+    pub struct JniThreadAttachGuard(#[allow(dead_code)] AttachGuard<'static>);
+
+    /// Menghubungkan thread worker saat ini ke JVM sekali untuk seluruh masa hidup scope.
+    pub fn attach_jni_thread_for_scope() -> Option<JniThreadAttachGuard> {
+        let rt = ANDROID_RUNTIME.get()?;
+        rt.vm.attach_current_thread().ok().map(JniThreadAttachGuard)
+    }
 
     /// Mendaftarkan konteks `JavaVM`, `Activity`, dan direktori data internal saat `android_main` mulai.
     pub fn init_android_runtime(
@@ -1556,43 +1567,43 @@ mod imp {
             pos as u32
         }
 
-        pub fn write_pcm16(&self, pcm_bytes: &[u8]) -> i32 {
+        /// Menulis PCM 16-bit secara non-blocking (`WRITE_NON_BLOCKING = 1`) agar thread audio
+        /// tidak pernah terblokir saat jeda, seek, scrub, atau penutupan pemutar.
+        pub fn write_pcm16_nonblocking(&self, pcm_bytes: &[u8]) -> i32 {
+            if pcm_bytes.is_empty() {
+                return 0;
+            }
             let Some(rt) = ANDROID_RUNTIME.get() else {
                 return -1;
             };
             let Ok(mut env) = rt.vm.attach_current_thread() else {
                 return -1;
             };
-            let mut total_written = 0i32;
+            let take = pcm_bytes.len().min(self.byte_buf_cap);
+            let chunk = &pcm_bytes[..take];
             let jarr: &JByteArray<'_> = self.byte_buf.as_obj().into();
-            for chunk in pcm_bytes.chunks(self.byte_buf_cap) {
-                let i8_slice =
-                    unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<i8>(), chunk.len()) };
-                if env.set_byte_array_region(jarr, 0, i8_slice).is_err() {
-                    clear_exc(&mut env);
-                    break;
-                }
-                let written = env
-                    .call_method(
-                        self.track.as_obj(),
-                        "write",
-                        "([BIII)I",
-                        &[
-                            JValue::Object(self.byte_buf.as_obj()),
-                            JValue::Int(0),
-                            JValue::Int(chunk.len() as i32),
-                            JValue::Int(0), // WRITE_BLOCKING
-                        ],
-                    )
-                    .and_then(|v| v.i())
-                    .unwrap_or(-1);
+            let i8_slice =
+                unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<i8>(), chunk.len()) };
+            if env.set_byte_array_region(jarr, 0, i8_slice).is_err() {
                 clear_exc(&mut env);
-                if written <= 0 {
-                    break;
-                }
-                total_written += written;
+                return -1;
             }
-            total_written
+            let written = env
+                .call_method(
+                    self.track.as_obj(),
+                    "write",
+                    "([BIII)I",
+                    &[
+                        JValue::Object(self.byte_buf.as_obj()),
+                        JValue::Int(0),
+                        JValue::Int(chunk.len() as i32),
+                        JValue::Int(1), // WRITE_NON_BLOCKING
+                    ],
+                )
+                .and_then(|v| v.i())
+                .unwrap_or(-1);
+            clear_exc(&mut env);
+            written
         }
     }
 

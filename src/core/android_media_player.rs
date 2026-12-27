@@ -177,7 +177,7 @@ impl PlaybackClock {
             return;
         }
         let cur = self.position_us_at(now);
-        if (audio_heard_us - cur).abs() > 45_000 {
+        if (audio_heard_us - cur).abs() > 65_000 {
             self.base_media_us = if self.duration_us > 0 {
                 audio_heard_us.clamp(0, self.duration_us)
             } else {
@@ -185,6 +185,29 @@ impl PlaybackClock {
             };
             self.anchor = now;
         }
+    }
+
+    /// Mengunci jangkar jam pemutaran pada PTS frame pertama agar awal video bebas lompatan.
+    pub fn anchor_at(&mut self, media_us: i64, now: Instant) {
+        self.base_media_us = if self.duration_us > 0 {
+            media_us.clamp(0, self.duration_us)
+        } else {
+            media_us.max(0)
+        };
+        self.anchor = now;
+    }
+
+    /// Memperbarui posisi pratinjau selama pengguna menggeser seekbar secara realtime.
+    pub fn set_scrub_preview(&mut self, target_us: i64, now: Instant) -> i64 {
+        let clamped = if self.duration_us > 0 {
+            target_us.clamp(0, self.duration_us)
+        } else {
+            target_us.max(0)
+        };
+        self.base_media_us = clamped;
+        self.anchor = now;
+        self.ended = false;
+        clamped
     }
 
     /// Menandai pemutaran mencapai ujung durasi.
@@ -332,6 +355,125 @@ fn yuv_pixel_to_color32(y: u8, u: u8, v: u8, cs: YuvColorSpace) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Mensterilkan flag sampel `AMediaExtractor` sebelum dikirim ke `AMediaCodec_queueInputBuffer`.
+/// `AMediaExtractor` memakai bit 2 (`ENCRYPTED`) dan bit 4 (`PARTIAL_FRAME`) yang bentrok dengan
+/// `CODEC_CONFIG` (2) dan `END_OF_STREAM` (4) milik `AMediaCodec`. Hanya bit keyframe (1) yang diteruskan.
+#[inline]
+pub fn sanitize_extractor_flags_for_codec(extractor_flags: u32) -> u32 {
+    if (extractor_flags & 1) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Menentukan apakah target scrub lanjutan masih aman didekode maju tanpa flush di dalam GOP yang sama.
+#[inline]
+pub fn should_scrub_decode_forward(last_pts_us: Option<i64>, target_us: i64) -> bool {
+    let Some(last) = last_pts_us else {
+        return false;
+    };
+    let delta = target_us - last;
+    delta > 0 && delta <= 1_800_000
+}
+
+#[inline(always)]
+fn convert_yuv_band(
+    planes: &Yuv420Planes<'_>,
+    map_x: &[usize],
+    map_y: &[usize],
+    out_w_us: usize,
+    band_y_start: usize,
+    band_pixels: &mut [Color32],
+) {
+    let rot = planes.rotation_degrees.rem_euclid(360);
+    let crop_l = planes.crop_left as usize;
+    let crop_t = planes.crop_top as usize;
+    let cw_us = planes.crop_width as usize;
+    let ch_us = planes.crop_height as usize;
+    let y_buf = planes.y;
+    let u_buf = planes.u;
+    let v_buf = planes.v;
+    let y_stride = planes.y_row_stride;
+    let u_stride = planes.u_row_stride;
+    let u_pstride = planes.u_pixel_stride.max(1);
+    let v_stride = planes.v_row_stride;
+    let v_pstride = planes.v_pixel_stride.max(1);
+    let cs = planes.color_space;
+    let band_rows = band_pixels.len() / out_w_us;
+
+    if rot == 0 {
+        let max_sx = crop_l + cw_us.saturating_sub(1);
+        let max_u_off = (max_sx >> 1) * u_pstride;
+        let max_v_off = (max_sx >> 1) * v_pstride;
+        for local_y in 0..band_rows {
+            let oy = band_y_start + local_y;
+            let sy = crop_t + map_y[oy];
+            let y_row_off = sy * y_stride;
+            let uv_y = sy >> 1;
+            let u_row_off = uv_y * u_stride;
+            let v_row_off = uv_y * v_stride;
+            let dst_row = &mut band_pixels[local_y * out_w_us..(local_y + 1) * out_w_us];
+            if y_row_off + max_sx < y_buf.len()
+                && u_row_off + max_u_off < u_buf.len()
+                && v_row_off + max_v_off < v_buf.len()
+            {
+                let y_row = &y_buf[y_row_off..];
+                let u_row = &u_buf[u_row_off..];
+                let v_row = &v_buf[v_row_off..];
+                for (ox, dst) in dst_row.iter_mut().enumerate() {
+                    let sx = crop_l + map_x[ox];
+                    let uv_x = sx >> 1;
+                    // SAFETY: batas maksimum baris `max_sx`, `max_u_off`, dan `max_v_off` sudah
+                    // diverifikasi terhadap panjang buffer di atas sebelum loop horizontal.
+                    let (yv, uv, vv) = unsafe {
+                        (
+                            *y_row.get_unchecked(sx),
+                            *u_row.get_unchecked(uv_x * u_pstride),
+                            *v_row.get_unchecked(uv_x * v_pstride),
+                        )
+                    };
+                    *dst = yuv_pixel_to_color32(yv, uv, vv, cs);
+                }
+            } else {
+                for (ox, dst) in dst_row.iter_mut().enumerate() {
+                    let sx = crop_l + map_x[ox];
+                    let uv_x = sx >> 1;
+                    let yi = y_row_off + sx;
+                    let ui = u_row_off + uv_x * u_pstride;
+                    let vi = v_row_off + uv_x * v_pstride;
+                    if yi < y_buf.len() && ui < u_buf.len() && vi < v_buf.len() {
+                        *dst = yuv_pixel_to_color32(y_buf[yi], u_buf[ui], v_buf[vi], cs);
+                    }
+                }
+            }
+        }
+    } else {
+        for local_y in 0..band_rows {
+            let oy = band_y_start + local_y;
+            let ry = map_y[oy];
+            let dst_row = &mut band_pixels[local_y * out_w_us..(local_y + 1) * out_w_us];
+            for (ox, dst) in dst_row.iter_mut().enumerate() {
+                let rx = map_x[ox];
+                let (sx, sy) = match rot {
+                    90 => (crop_l + ry, crop_t + (ch_us - 1 - rx)),
+                    180 => (crop_l + (cw_us - 1 - rx), crop_t + (ch_us - 1 - ry)),
+                    270 => (crop_l + (cw_us - 1 - ry), crop_t + rx),
+                    _ => (crop_l + rx, crop_t + ry),
+                };
+                let uv_x = sx >> 1;
+                let uv_y = sy >> 1;
+                let yi = sy * y_stride + sx;
+                let ui = uv_y * u_stride + uv_x * u_pstride;
+                let vi = uv_y * v_stride + uv_x * v_pstride;
+                if yi < y_buf.len() && ui < u_buf.len() && vi < v_buf.len() {
+                    *dst = yuv_pixel_to_color32(y_buf[yi], u_buf[ui], v_buf[vi], cs);
+                }
+            }
+        }
+    }
+}
+
 /// Mengonversi frame YUV 4:2:0 menjadi `ColorImage` RGBA siap render dalam 1 pass
 /// (sekaligus cropping, rotasi `0/90/180/270`, dan downscale adaptif dengan multithread 4 inti).
 pub fn yuv420_to_rgba_rotated_scaled(
@@ -351,12 +493,8 @@ pub fn yuv420_to_rgba_rotated_scaled(
     let out_h_us = out_h as usize;
     let mut pixels = vec![Color32::BLACK; out_w_us * out_h_us];
 
-    let crop_l = planes.crop_left as usize;
-    let crop_t = planes.crop_top as usize;
     let cw_us = cw as usize;
     let ch_us = ch as usize;
-
-    // Pra-hitung indeks koordinat sumber dalam fixed-point 16-bit agar loop dalam bebas pembagian
     let (rot_w, rot_h) = if rot == 90 || rot == 270 {
         (ch_us, cw_us)
     } else {
@@ -368,61 +506,6 @@ pub fn yuv420_to_rgba_rotated_scaled(
     let map_y: Vec<usize> = (0..out_h_us)
         .map(|oy| ((oy * rot_h + (out_h_us >> 1)) / out_h_us).min(rot_h - 1))
         .collect();
-
-    let y_buf = planes.y;
-    let u_buf = planes.u;
-    let v_buf = planes.v;
-    let y_stride = planes.y_row_stride;
-    let u_stride = planes.u_row_stride;
-    let u_pstride = planes.u_pixel_stride.max(1);
-    let v_stride = planes.v_row_stride;
-    let v_pstride = planes.v_pixel_stride.max(1);
-    let cs = planes.color_space;
-
-    let convert_band = |band_y_start: usize, band_pixels: &mut [Color32]| {
-        let band_rows = band_pixels.len() / out_w_us;
-        for local_y in 0..band_rows {
-            let oy = band_y_start + local_y;
-            let ry = map_y[oy];
-            let dst_row = &mut band_pixels[local_y * out_w_us..(local_y + 1) * out_w_us];
-
-            if rot == 0 {
-                let sy = crop_t + ry;
-                let y_row_off = sy * y_stride;
-                let uv_y = sy >> 1;
-                let u_row_off = uv_y * u_stride;
-                let v_row_off = uv_y * v_stride;
-                for (ox, dst) in dst_row.iter_mut().enumerate() {
-                    let sx = crop_l + map_x[ox];
-                    let uv_x = sx >> 1;
-                    let yi = y_row_off + sx;
-                    let ui = u_row_off + uv_x * u_pstride;
-                    let vi = v_row_off + uv_x * v_pstride;
-                    if yi < y_buf.len() && ui < u_buf.len() && vi < v_buf.len() {
-                        *dst = yuv_pixel_to_color32(y_buf[yi], u_buf[ui], v_buf[vi], cs);
-                    }
-                }
-            } else {
-                for (ox, dst) in dst_row.iter_mut().enumerate() {
-                    let rx = map_x[ox];
-                    let (sx, sy) = match rot {
-                        90 => (crop_l + ry, crop_t + (ch_us - 1 - rx)),
-                        180 => (crop_l + (cw_us - 1 - rx), crop_t + (ch_us - 1 - ry)),
-                        270 => (crop_l + (cw_us - 1 - ry), crop_t + rx),
-                        _ => (crop_l + rx, crop_t + ry),
-                    };
-                    let uv_x = sx >> 1;
-                    let uv_y = sy >> 1;
-                    let yi = sy * y_stride + sx;
-                    let ui = uv_y * u_stride + uv_x * u_pstride;
-                    let vi = uv_y * v_stride + uv_x * v_pstride;
-                    if yi < y_buf.len() && ui < u_buf.len() && vi < v_buf.len() {
-                        *dst = yuv_pixel_to_color32(y_buf[yi], u_buf[ui], v_buf[vi], cs);
-                    }
-                }
-            }
-        }
-    };
 
     if out_w_us * out_h_us >= 160_000 {
         let num_threads = 4usize.min(out_h_us);
@@ -439,11 +522,13 @@ pub fn yuv420_to_rgba_rotated_scaled(
                 rest = tail;
                 let y0 = y_cursor;
                 y_cursor += take_rows;
-                s.spawn(move || convert_band(y0, band));
+                let map_x_ref = &map_x;
+                let map_y_ref = &map_y;
+                s.spawn(move || convert_yuv_band(planes, map_x_ref, map_y_ref, out_w_us, y0, band));
             }
         });
     } else {
-        convert_band(0, &mut pixels);
+        convert_yuv_band(planes, &map_x, &map_y, out_w_us, 0, &mut pixels);
     }
 
     Some(ColorImage {
@@ -545,10 +630,13 @@ impl NativeMediaPlayer {
     pub fn toggle_playing(&self) {}
     pub fn seek_to_us(&self, _target_us: i64) {}
     pub fn seek_relative_us(&self, _delta_us: i64) {}
+    pub fn begin_or_update_scrub(&self, _target_us: i64) {}
+    pub fn finish_scrub(&self, _target_us: i64, _resume_playing: bool) {}
     pub fn set_muted(&self, _muted: bool) {}
     pub fn set_looping(&self, _looping: bool) {}
     pub fn set_speed(&self, _speed: f32) {}
     pub fn stop(&mut self) {}
+    pub fn stop_async(self) {}
 }
 
 #[cfg(target_os = "android")]
@@ -565,11 +653,14 @@ mod android_imp {
     use egui::Context;
 
     use super::{
-        normalize_pcm_to_i16_bytes, parse_media_image2, yuv420_to_rgba_rotated_scaled,
-        DecodedVideoFrame, MediaImage2Layout, MediaStreamInfo, PlaybackClock, PlaybackSnapshot,
-        Yuv420Planes, YuvColorSpace,
+        compute_video_output_dims, convert_yuv_band, normalize_pcm_to_i16_bytes,
+        parse_media_image2, sanitize_extractor_flags_for_codec, should_scrub_decode_forward,
+        yuv420_to_rgba_rotated_scaled, DecodedVideoFrame, MediaImage2Layout, MediaStreamInfo,
+        PlaybackClock, PlaybackSnapshot, Yuv420Planes, YuvColorSpace,
     };
-    use crate::core::android_bridge::{android_open_readonly_fd, AndroidAudioTrack};
+    use crate::core::android_bridge::{
+        android_open_readonly_fd, attach_jni_thread_for_scope, AndroidAudioTrack,
+    };
 
     // -----------------------------------------------------------------------
     // FFI NDK `libmediandk.so` (API 24/28+, 0 crate tambahan)
@@ -615,6 +706,7 @@ mod android_imp {
     const AMEDIA_OK: i32 = 0;
     const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
     const SEEK_PREVIOUS_SYNC: c_int = 0;
+    const SEEK_CLOSEST_SYNC: c_int = 2;
     const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
     const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
     const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -822,14 +914,246 @@ mod android_imp {
         }
     }
 
-    struct CodecGuard(*mut AMediaCodec);
+    struct CodecGuard {
+        raw: *mut AMediaCodec,
+        started: bool,
+    }
+    impl CodecGuard {
+        fn new(raw: *mut AMediaCodec) -> Self {
+            Self {
+                raw,
+                started: false,
+            }
+        }
+    }
     impl Drop for CodecGuard {
         fn drop(&mut self) {
-            if !self.0.is_null() {
+            if !self.raw.is_null() {
                 unsafe {
-                    let _ = AMediaCodec_stop(self.0);
-                    let _ = AMediaCodec_delete(self.0);
+                    if self.started {
+                        let _ = AMediaCodec_stop(self.raw);
+                    }
+                    let _ = AMediaCodec_delete(self.raw);
                 }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pool 3 worker persisten untuk konversi YUV420->RGBA 4-inti tanpa `pthread_create` per frame
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Default)]
+    struct YuvBandJob {
+        generation: u64,
+        planes_ptr: usize,
+        map_x_ptr: usize,
+        map_x_len: usize,
+        map_y_ptr: usize,
+        map_y_len: usize,
+        pixels_ptr: usize,
+        out_w: usize,
+        out_h: usize,
+    }
+
+    struct YuvPoolState {
+        job: YuvBandJob,
+        completed: usize,
+        quit: bool,
+    }
+
+    struct YuvPoolInner {
+        state: Mutex<YuvPoolState>,
+        work_cond: Condvar,
+        done_cond: Condvar,
+    }
+
+    struct YuvWorkerPool {
+        inner: Arc<YuvPoolInner>,
+        workers: Vec<JoinHandle<()>>,
+        map_x_cache: Vec<usize>,
+        map_y_cache: Vec<usize>,
+        cached_dims: (usize, usize, usize, usize),
+    }
+
+    impl YuvWorkerPool {
+        const HELPER_THREADS: usize = 3;
+
+        fn new() -> Self {
+            let inner = Arc::new(YuvPoolInner {
+                state: Mutex::new(YuvPoolState {
+                    job: YuvBandJob::default(),
+                    completed: Self::HELPER_THREADS,
+                    quit: false,
+                }),
+                work_cond: Condvar::new(),
+                done_cond: Condvar::new(),
+            });
+            let mut workers = Vec::with_capacity(Self::HELPER_THREADS);
+            for helper_idx in 0..Self::HELPER_THREADS {
+                let inner_c = inner.clone();
+                if let Ok(h) = thread::Builder::new()
+                    .name(format!("simpan-yuv-{helper_idx}"))
+                    .spawn(move || {
+                        let mut last_gen = 0u64;
+                        let band_idx = helper_idx + 1;
+                        let total_bands = Self::HELPER_THREADS + 1;
+                        loop {
+                            let job = {
+                                let mut st = inner_c.state.lock().unwrap();
+                                while st.job.generation == last_gen && !st.quit {
+                                    st = inner_c.work_cond.wait(st).unwrap();
+                                }
+                                if st.quit {
+                                    return;
+                                }
+                                last_gen = st.job.generation;
+                                st.job
+                            };
+
+                            let rows_per = job.out_h.div_ceil(total_bands);
+                            let y0 = band_idx * rows_per;
+                            if y0 < job.out_h {
+                                let take = rows_per.min(job.out_h - y0);
+                                unsafe {
+                                    let planes = &*(job.planes_ptr as *const Yuv420Planes<'_>);
+                                    let map_x = std::slice::from_raw_parts(
+                                        job.map_x_ptr as *const usize,
+                                        job.map_x_len,
+                                    );
+                                    let map_y = std::slice::from_raw_parts(
+                                        job.map_y_ptr as *const usize,
+                                        job.map_y_len,
+                                    );
+                                    let dst = std::slice::from_raw_parts_mut(
+                                        (job.pixels_ptr as *mut egui::Color32).add(y0 * job.out_w),
+                                        take * job.out_w,
+                                    );
+                                    convert_yuv_band(planes, map_x, map_y, job.out_w, y0, dst);
+                                }
+                            }
+
+                            let mut st = inner_c.state.lock().unwrap();
+                            st.completed += 1;
+                            if st.completed >= Self::HELPER_THREADS {
+                                inner_c.done_cond.notify_one();
+                            }
+                        }
+                    })
+                {
+                    workers.push(h);
+                }
+            }
+            Self {
+                inner,
+                workers,
+                map_x_cache: Vec::new(),
+                map_y_cache: Vec::new(),
+                cached_dims: (0, 0, 0, 0),
+            }
+        }
+
+        fn convert(
+            &mut self,
+            planes: &Yuv420Planes<'_>,
+            max_short: u32,
+            max_long: u32,
+        ) -> Option<egui::ColorImage> {
+            let cw = planes.crop_width;
+            let ch = planes.crop_height;
+            if cw < 2 || ch < 2 || planes.y.is_empty() || planes.u.is_empty() || planes.v.is_empty()
+            {
+                return None;
+            }
+            let rot = planes.rotation_degrees.rem_euclid(360);
+            let (out_w, out_h) = compute_video_output_dims(cw, ch, rot, max_short, max_long);
+            let out_w_us = out_w as usize;
+            let out_h_us = out_h as usize;
+            let (rot_w, rot_h) = if rot == 90 || rot == 270 {
+                (ch as usize, cw as usize)
+            } else {
+                (cw as usize, ch as usize)
+            };
+
+            if self.cached_dims != (out_w_us, out_h_us, rot_w, rot_h) {
+                self.map_x_cache.clear();
+                self.map_x_cache.extend(
+                    (0..out_w_us)
+                        .map(|ox| ((ox * rot_w + (out_w_us >> 1)) / out_w_us).min(rot_w - 1)),
+                );
+                self.map_y_cache.clear();
+                self.map_y_cache.extend(
+                    (0..out_h_us)
+                        .map(|oy| ((oy * rot_h + (out_h_us >> 1)) / out_h_us).min(rot_h - 1)),
+                );
+                self.cached_dims = (out_w_us, out_h_us, rot_w, rot_h);
+            }
+
+            let mut pixels = vec![egui::Color32::BLACK; out_w_us * out_h_us];
+            let helper_count = self.workers.len();
+            if helper_count == Self::HELPER_THREADS && out_w_us * out_h_us >= 120_000 {
+                let total_bands = helper_count + 1;
+                let rows_per = out_h_us.div_ceil(total_bands);
+                let y0_rows = rows_per.min(out_h_us);
+                {
+                    let mut st = self.inner.state.lock().unwrap();
+                    let next_gen = st.job.generation.wrapping_add(1).max(1);
+                    st.completed = 0;
+                    st.job = YuvBandJob {
+                        generation: next_gen,
+                        planes_ptr: (planes as *const Yuv420Planes<'_>) as usize,
+                        map_x_ptr: self.map_x_cache.as_ptr() as usize,
+                        map_x_len: self.map_x_cache.len(),
+                        map_y_ptr: self.map_y_cache.as_ptr() as usize,
+                        map_y_len: self.map_y_cache.len(),
+                        pixels_ptr: pixels.as_mut_ptr() as usize,
+                        out_w: out_w_us,
+                        out_h: out_h_us,
+                    };
+                    self.inner.work_cond.notify_all();
+                }
+
+                // Jalankan pita 0 langsung di thread pemanggil paralel bersama 3 helper
+                convert_yuv_band(
+                    planes,
+                    &self.map_x_cache,
+                    &self.map_y_cache,
+                    out_w_us,
+                    0,
+                    &mut pixels[..y0_rows * out_w_us],
+                );
+
+                let mut st = self.inner.state.lock().unwrap();
+                while st.completed < helper_count {
+                    st = self.inner.done_cond.wait(st).unwrap();
+                }
+            } else {
+                convert_yuv_band(
+                    planes,
+                    &self.map_x_cache,
+                    &self.map_y_cache,
+                    out_w_us,
+                    0,
+                    &mut pixels,
+                );
+            }
+
+            Some(egui::ColorImage {
+                size: [out_w_us, out_h_us],
+                source_size: egui::vec2(out_w as f32, out_h as f32),
+                pixels,
+            })
+        }
+    }
+
+    impl Drop for YuvWorkerPool {
+        fn drop(&mut self) {
+            if let Ok(mut st) = self.inner.state.lock() {
+                st.quit = true;
+            }
+            self.inner.work_cond.notify_all();
+            for h in self.workers.drain(..) {
+                let _ = h.join();
             }
         }
     }
@@ -876,6 +1200,10 @@ mod android_imp {
         video_eos: bool,
         audio_eos: bool,
         control_seq: u64,
+        startup_anchored: bool,
+        scrubbing: bool,
+        scrub_target_us: i64,
+        scrub_seq: u64,
     }
 
     struct PlayerShared {
@@ -952,6 +1280,10 @@ mod android_imp {
                     video_eos: false,
                     audio_eos: false,
                     control_seq: 0,
+                    startup_anchored: false,
+                    scrubbing: false,
+                    scrub_target_us: 0,
+                    scrub_seq: 0,
                 }),
                 cond: Condvar::new(),
                 stop: AtomicBool::new(false),
@@ -1002,6 +1334,7 @@ mod android_imp {
             if playing && st.clock.ended {
                 st.video_eos = false;
                 st.audio_eos = false;
+                st.startup_anchored = false;
                 st.clock.seek_to(0, now);
             }
             st.clock.set_playing(playing, now);
@@ -1022,8 +1355,10 @@ mod android_imp {
         pub fn seek_to_us(&self, target_us: i64) {
             let now = Instant::now();
             let mut st = self.shared.state.lock().unwrap();
+            st.scrubbing = false;
             st.video_eos = false;
             st.audio_eos = false;
+            st.startup_anchored = false;
             st.clock.seek_to(target_us, now);
             st.control_seq = st.control_seq.wrapping_add(1);
             drop(st);
@@ -1035,9 +1370,44 @@ mod android_imp {
             let now = Instant::now();
             let mut st = self.shared.state.lock().unwrap();
             let cur = st.clock.position_us_at(now);
+            st.scrubbing = false;
             st.video_eos = false;
             st.audio_eos = false;
+            st.startup_anchored = false;
             st.clock.seek_to(cur + delta_us, now);
+            st.control_seq = st.control_seq.wrapping_add(1);
+            drop(st);
+            self.shared.notify();
+            self.shared.ctx.request_repaint();
+        }
+
+        /// Memperbarui target pratinjau realtime saat jari menggeser seekbar.
+        /// Posisi terbaru selalu dikoalesensikan tanpa memblokir UI atau membunyikan audio.
+        pub fn begin_or_update_scrub(&self, target_us: i64) {
+            let now = Instant::now();
+            let mut st = self.shared.state.lock().unwrap();
+            let clamped = st.clock.set_scrub_preview(target_us, now);
+            st.scrubbing = true;
+            st.scrub_target_us = clamped;
+            st.scrub_seq = st.scrub_seq.wrapping_add(1);
+            st.video_eos = false;
+            st.audio_eos = false;
+            st.control_seq = st.control_seq.wrapping_add(1);
+            drop(st);
+            self.shared.notify();
+            self.shared.ctx.request_repaint();
+        }
+
+        /// Mengakhiri mode scrub dengan 1 seek presisi pada posisi akhir dan memulihkan putar/jeda.
+        pub fn finish_scrub(&self, target_us: i64, resume_playing: bool) {
+            let now = Instant::now();
+            let mut st = self.shared.state.lock().unwrap();
+            st.scrubbing = false;
+            st.video_eos = false;
+            st.audio_eos = false;
+            st.startup_anchored = false;
+            st.clock.seek_to(target_us, now);
+            st.clock.set_playing(resume_playing, now);
             st.control_seq = st.control_seq.wrapping_add(1);
             drop(st);
             self.shared.notify();
@@ -1074,6 +1444,24 @@ mod android_imp {
             for handle in self.workers.drain(..) {
                 let _ = handle.join();
             }
+        }
+
+        /// Menghentikan pemutar secara instan tanpa memblokir thread UI (`android_main`),
+        /// melepaskan dekoder hardware dan `AudioTrack` di thread bersih latar belakang.
+        pub fn stop_async(mut self) {
+            self.shared.stop.store(true, Ordering::Release);
+            self.shared.notify();
+            let workers = std::mem::take(&mut self.workers);
+            if workers.is_empty() {
+                return;
+            }
+            let _ = thread::Builder::new()
+                .name("simpan-media-stop".into())
+                .spawn(move || {
+                    for h in workers {
+                        let _ = h.join();
+                    }
+                });
         }
     }
 
@@ -1167,6 +1555,9 @@ mod android_imp {
         if unsafe { AMediaExtractor_selectTrack(ex.0, v_idx) } != AMEDIA_OK {
             return None;
         }
+        unsafe {
+            let _ = AMediaExtractor_seekTo(ex.0, 0, SEEK_PREVIOUS_SYNC);
+        }
         let track_fmt_raw = unsafe { AMediaExtractor_getTrackFormat(ex.0, v_idx) };
         if track_fmt_raw.is_null() {
             return None;
@@ -1177,7 +1568,7 @@ mod android_imp {
         if codec_raw.is_null() {
             return None;
         }
-        let codec = CodecGuard(codec_raw);
+        let mut codec = CodecGuard::new(codec_raw);
         unsafe {
             AMediaFormat_setInt32(
                 track_fmt.0,
@@ -1186,14 +1577,15 @@ mod android_imp {
             );
         }
         if unsafe {
-            AMediaCodec_configure(codec.0, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0)
+            AMediaCodec_configure(codec.raw, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0)
         } != AMEDIA_OK
         {
             return None;
         }
-        if unsafe { AMediaCodec_start(codec.0) } != AMEDIA_OK {
+        if unsafe { AMediaCodec_start(codec.raw) } != AMEDIA_OK {
             return None;
         }
+        codec.started = true;
 
         let init_w = summary.video_width.max(2);
         let init_h = summary.video_height.max(2);
@@ -1222,18 +1614,18 @@ mod android_imp {
 
         while Instant::now() < deadline {
             if !input_eos && packets_fed < 24 {
-                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.0, 2_000) };
+                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.raw, 2_000) };
                 if in_idx >= 0 {
                     let mut cap = 0usize;
                     let in_ptr =
-                        unsafe { AMediaCodec_getInputBuffer(codec.0, in_idx as usize, &mut cap) };
+                        unsafe { AMediaCodec_getInputBuffer(codec.raw, in_idx as usize, &mut cap) };
                     if !in_ptr.is_null() && cap > 0 {
                         let sample_size =
                             unsafe { AMediaExtractor_readSampleData(ex.0, in_ptr, cap) };
                         if sample_size < 0 {
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     0,
@@ -1244,10 +1636,12 @@ mod android_imp {
                             input_eos = true;
                         } else {
                             let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0) as u64;
-                            let flags = unsafe { AMediaExtractor_getSampleFlags(ex.0) };
+                            let flags = sanitize_extractor_flags_for_codec(unsafe {
+                                AMediaExtractor_getSampleFlags(ex.0)
+                            });
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     sample_size as usize,
@@ -1263,9 +1657,9 @@ mod android_imp {
             }
 
             let mut info = AMediaCodecBufferInfo::default();
-            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 8_000) };
+            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.raw, &mut info, 8_000) };
             if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
-                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.0) };
+                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.raw) };
                 if !fmt_raw.is_null() {
                     let fmt = FormatGuard(fmt_raw);
                     layout = unsafe {
@@ -1281,7 +1675,7 @@ mod android_imp {
             } else if out_idx >= 0 {
                 let mut out_size = 0usize;
                 let out_ptr = unsafe {
-                    AMediaCodec_getOutputBuffer(codec.0, out_idx as usize, &mut out_size)
+                    AMediaCodec_getOutputBuffer(codec.raw, out_idx as usize, &mut out_size)
                 };
                 let img = if !out_ptr.is_null() && info.size > 0 {
                     let off = info.offset.max(0) as usize;
@@ -1289,7 +1683,7 @@ mod android_imp {
                     if end > off {
                         let slice =
                             unsafe { std::slice::from_raw_parts(out_ptr.add(off), end - off) };
-                        decode_byte_buffer_frame(slice, layout, summary.video_rotation)
+                        decode_byte_buffer_frame(slice, layout, summary.video_rotation, None)
                     } else {
                         None
                     }
@@ -1297,7 +1691,7 @@ mod android_imp {
                     None
                 };
                 unsafe {
-                    let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                    let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
                 }
                 if img.is_some() {
                     return img;
@@ -1311,6 +1705,10 @@ mod android_imp {
     }
 
     fn coordinator_thread(source_uri: String, fallback_us: i64, shared: Arc<PlayerShared>) {
+        let _jni_guard = attach_jni_thread_for_scope();
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         let (summary, probed_ex) = match probe_tracks(&source_uri, fallback_us) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1322,6 +1720,9 @@ mod android_imp {
                 return;
             }
         };
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         let mut reusable_ex = Some(probed_ex);
 
         let rot = summary.video_rotation.rem_euclid(360);
@@ -1466,6 +1867,7 @@ mod android_imp {
         reader: *mut AImageReader,
         rotation: i32,
         color_space: YuvColorSpace,
+        pool: Option<&mut YuvWorkerPool>,
     ) -> Result<Option<egui::ColorImage>, ()> {
         let mut image: *mut AImage = ptr::null_mut();
         for attempt in 0..32 {
@@ -1546,11 +1948,12 @@ mod android_imp {
                     rotation_degrees: rotation,
                     color_space,
                 };
-                Ok(yuv420_to_rgba_rotated_scaled(
-                    &planes,
-                    MAX_VIDEO_SHORT_PX,
-                    MAX_VIDEO_LONG_PX,
-                ))
+                let img = if let Some(p) = pool {
+                    p.convert(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+                } else {
+                    yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+                };
+                Ok(img)
             } else {
                 Err(())
             };
@@ -1566,6 +1969,7 @@ mod android_imp {
         buf: &[u8],
         layout: ByteBufferLayout,
         rotation: i32,
+        pool: Option<&mut YuvWorkerPool>,
     ) -> Option<egui::ColorImage> {
         // Jalur primer eksak: gunakan header `MediaImage2` (`image-data`) bila disediakan Codec2
         if let Some(img2) = layout.image2 {
@@ -1586,11 +1990,11 @@ mod android_imp {
                     rotation_degrees: rotation,
                     color_space: layout.color_space,
                 };
-                return yuv420_to_rgba_rotated_scaled(
-                    &planes,
-                    MAX_VIDEO_SHORT_PX,
-                    MAX_VIDEO_LONG_PX,
-                );
+                return if let Some(p) = pool {
+                    p.convert(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+                } else {
+                    yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+                };
             }
         }
 
@@ -1627,7 +2031,11 @@ mod android_imp {
                 rotation_degrees: rotation,
                 color_space: layout.color_space,
             };
-            yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            if let Some(p) = pool {
+                p.convert(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            } else {
+                yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            }
         } else {
             if rest.len() < 2 {
                 return None;
@@ -1648,7 +2056,11 @@ mod android_imp {
                 rotation_degrees: rotation,
                 color_space: layout.color_space,
             };
-            yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            if let Some(p) = pool {
+                p.convert(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            } else {
+                yuv420_to_rgba_rotated_scaled(&planes, MAX_VIDEO_SHORT_PX, MAX_VIDEO_LONG_PX)
+            }
         }
     }
 
@@ -1721,12 +2133,22 @@ mod android_imp {
         use_image_reader: bool,
         shared: &Arc<PlayerShared>,
     ) -> Result<(), String> {
+        let _jni_guard = attach_jni_thread_for_scope();
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let ex = match initial_ex {
             Some(existing) => existing,
             None => open_extractor_for_uri(uri)?,
         };
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if unsafe { AMediaExtractor_selectTrack(ex.0, track_idx) } != AMEDIA_OK {
             return Err("Gagal memilih trek video.".to_string());
+        }
+        unsafe {
+            let _ = AMediaExtractor_seekTo(ex.0, 0, SEEK_PREVIOUS_SYNC);
         }
         let track_fmt_raw = unsafe { AMediaExtractor_getTrackFormat(ex.0, track_idx) };
         if track_fmt_raw.is_null() {
@@ -1741,7 +2163,7 @@ mod android_imp {
                 "Dekoder video '{mime}' tidak tersedia di perangkat ini."
             ));
         }
-        let codec = CodecGuard(codec_raw);
+        let mut codec = CodecGuard::new(codec_raw);
 
         let mut reader_guard: Option<ImageReaderGuard> = None;
         let surface_ptr: *mut ANativeWindow = if use_image_reader {
@@ -1776,15 +2198,20 @@ mod android_imp {
             ptr::null_mut()
         };
 
-        if unsafe { AMediaCodec_configure(codec.0, track_fmt.0, surface_ptr, ptr::null_mut(), 0) }
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if unsafe { AMediaCodec_configure(codec.raw, track_fmt.0, surface_ptr, ptr::null_mut(), 0) }
             != AMEDIA_OK
         {
             return Err("Konfigurasi dekoder video gagal.".to_string());
         }
-        if unsafe { AMediaCodec_start(codec.0) } != AMEDIA_OK {
+        if unsafe { AMediaCodec_start(codec.raw) } != AMEDIA_OK {
             return Err("Gagal memulai dekoder video.".to_string());
         }
+        codec.started = true;
 
+        let mut yuv_pool = YuvWorkerPool::new();
         let mut layout = ByteBufferLayout {
             width: init_w.max(2),
             height: init_h.max(2),
@@ -1800,47 +2227,346 @@ mod android_imp {
         };
 
         let mut seen_gen = { shared.state.lock().unwrap().clock.generation };
+        let mut seen_scrub_seq = 0u64;
+        let mut scrub_gop_sync_pts: Option<i64> = None;
+        let mut scrub_last_pts: Option<i64> = None;
         let mut seek_skip_until_us: Option<i64> = None;
         let mut input_eos = false;
         let mut output_eos = false;
         let mut rendered_any_frame = false;
         let mut force_show_one_frame = true;
 
+        enum LoopStep {
+            Scrub {
+                seq: u64,
+                target_us: i64,
+            },
+            Play {
+                gen: u64,
+                playing: bool,
+                pos_us: i64,
+            },
+        }
+
+        let publish_frame = |image: egui::ColorImage, pts_us: i64| {
+            let seq = shared.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut slot) = shared.latest_frame.lock() {
+                *slot = Some(DecodedVideoFrame {
+                    image,
+                    pts_us,
+                    frame_seq: seq,
+                });
+            }
+            shared.ctx.request_repaint();
+        };
+
         while !shared.stop.load(Ordering::Acquire) {
-            // 1. Cek seek atau status jeda/EOS
-            let (cur_gen, playing, pos_us, speed) = {
+            // 1. Cek mode scrub realtime, seek presisi, jeda, atau EOS
+            let step = {
                 let mut st = shared.state.lock().unwrap();
                 loop {
                     if shared.stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    if st.scrubbing {
+                        if st.scrub_seq != seen_scrub_seq {
+                            break LoopStep::Scrub {
+                                seq: st.scrub_seq,
+                                target_us: st.scrub_target_us,
+                            };
+                        }
+                        st = shared.cond.wait(st).unwrap();
+                        continue;
+                    }
                     let now = Instant::now();
                     if st.clock.generation != seen_gen {
-                        break (
-                            st.clock.generation,
-                            st.clock.playing,
-                            st.clock.position_us_at(now),
-                            st.clock.speed,
-                        );
+                        break LoopStep::Play {
+                            gen: st.clock.generation,
+                            playing: st.clock.playing,
+                            pos_us: st.clock.position_us_at(now),
+                        };
                     }
                     if (!st.clock.playing && !force_show_one_frame) || output_eos {
                         st = shared.cond.wait(st).unwrap();
                         continue;
                     }
-                    break (
-                        st.clock.generation,
-                        st.clock.playing,
-                        st.clock.position_us_at(now),
-                        st.clock.speed,
-                    );
+                    break LoopStep::Play {
+                        gen: st.clock.generation,
+                        playing: st.clock.playing,
+                        pos_us: st.clock.position_us_at(now),
+                    };
                 }
             };
+
+            // -----------------------------------------------------------------
+            // JALUR SCRUB REALTIME: keyframe 15 ms + maju mulus di dalam GOP sama
+            // -----------------------------------------------------------------
+            if let LoopStep::Scrub { seq, mut target_us } = step {
+                seen_scrub_seq = seq;
+                input_eos = false;
+                output_eos = false;
+
+                let forward_in_gop = should_scrub_decode_forward(scrub_last_pts, target_us);
+                let mut jumped_to_keyframe = false;
+                let mut keyframe_emitted = forward_in_gop;
+
+                if !forward_in_gop {
+                    // Pilih keyframe terdekat (SEEK_CLOSEST_SYNC) agar geser cepat 00:00..00:26
+                    // langsung memunculkan frame baru tiap ~15-20 ms tanpa terhenti di GOP panjang.
+                    unsafe {
+                        let _ = AMediaExtractor_seekTo(ex.0, target_us, SEEK_CLOSEST_SYNC);
+                    }
+                    let closest_pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0);
+                    let need_prev_for_refine = closest_pts > target_us + 800_000;
+                    let chosen_sync = if need_prev_for_refine {
+                        unsafe {
+                            let _ = AMediaExtractor_seekTo(ex.0, target_us, SEEK_PREVIOUS_SYNC);
+                        }
+                        let prev_pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0);
+                        // Jika prev keyframe terlalu jauh (> 2,4 dtk), tetap pakai closest keyframe instan!
+                        if target_us - prev_pts > 2_400_000 {
+                            unsafe {
+                                let _ = AMediaExtractor_seekTo(ex.0, target_us, SEEK_CLOSEST_SYNC);
+                            }
+                            closest_pts
+                        } else {
+                            prev_pts
+                        }
+                    } else {
+                        closest_pts
+                    };
+
+                    // Hindari flush ulang bila dekoder sudah berdiri tepat pada keyframe yang sama
+                    if scrub_gop_sync_pts == Some(chosen_sync)
+                        && scrub_last_pts
+                            .is_some_and(|p| target_us >= p && target_us - p <= 2_400_000)
+                    {
+                        keyframe_emitted = true;
+                    } else {
+                        unsafe {
+                            let _ = AMediaCodec_flush(codec.raw);
+                        }
+                        scrub_gop_sync_pts = Some(chosen_sync);
+                        scrub_last_pts = None;
+                        jumped_to_keyframe = true;
+                        keyframe_emitted = false;
+                    }
+                }
+
+                let scrub_deadline = Instant::now() + Duration::from_millis(160);
+                let mut scrub_input_eos = false;
+                let mut scrub_iters = 0u32;
+
+                while !shared.stop.load(Ordering::Acquire)
+                    && Instant::now() < scrub_deadline
+                    && scrub_iters < 180
+                {
+                    scrub_iters += 1;
+
+                    // Koalesensi target terbaru bila jari terus bergerak selama dekode scrub
+                    let (still_scrub, latest_seq, latest_target) = {
+                        let st = shared.state.lock().unwrap();
+                        (st.scrubbing, st.scrub_seq, st.scrub_target_us)
+                    };
+                    if !still_scrub {
+                        break;
+                    }
+                    if latest_seq != seen_scrub_seq {
+                        // Jika jari bergerak maju dalam GOP yang sama, perbarui target tanpa flush!
+                        if keyframe_emitted
+                            && should_scrub_decode_forward(scrub_last_pts, latest_target)
+                        {
+                            seen_scrub_seq = latest_seq;
+                            target_us = latest_target;
+                        } else if keyframe_emitted {
+                            // Sudah tampilkan 1 frame preview -> segera tangani lompatan baru!
+                            break;
+                        }
+                    }
+
+                    if !scrub_input_eos {
+                        let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.raw, 1_500) };
+                        if in_idx >= 0 {
+                            let mut cap = 0usize;
+                            let in_ptr = unsafe {
+                                AMediaCodec_getInputBuffer(codec.raw, in_idx as usize, &mut cap)
+                            };
+                            if !in_ptr.is_null() && cap > 0 {
+                                let sample_size =
+                                    unsafe { AMediaExtractor_readSampleData(ex.0, in_ptr, cap) };
+                                if sample_size < 0 {
+                                    unsafe {
+                                        let _ = AMediaCodec_queueInputBuffer(
+                                            codec.raw,
+                                            in_idx as usize,
+                                            0,
+                                            0,
+                                            0,
+                                            BUFFER_FLAG_END_OF_STREAM,
+                                        );
+                                    }
+                                    scrub_input_eos = true;
+                                } else {
+                                    let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0)
+                                        as u64;
+                                    let flags = sanitize_extractor_flags_for_codec(unsafe {
+                                        AMediaExtractor_getSampleFlags(ex.0)
+                                    });
+                                    unsafe {
+                                        let _ = AMediaCodec_queueInputBuffer(
+                                            codec.raw,
+                                            in_idx as usize,
+                                            0,
+                                            sample_size as usize,
+                                            pts,
+                                            flags,
+                                        );
+                                        let _ = AMediaExtractor_advance(ex.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut info = AMediaCodecBufferInfo::default();
+                    let out_idx =
+                        unsafe { AMediaCodec_dequeueOutputBuffer(codec.raw, &mut info, 2_500) };
+                    if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
+                        let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.raw) };
+                        if !fmt_raw.is_null() {
+                            let fmt = FormatGuard(fmt_raw);
+                            layout = unsafe {
+                                parse_output_layout(
+                                    fmt.0,
+                                    layout.width,
+                                    layout.height,
+                                    init_color_std,
+                                    init_color_range,
+                                )
+                            };
+                        }
+                        continue;
+                    } else if out_idx < 0 {
+                        continue;
+                    }
+
+                    let is_eos_buf = (info.flags & BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if info.size <= 0 {
+                        unsafe {
+                            let _ =
+                                AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
+                        }
+                        if is_eos_buf {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let pts_us = info.presentation_time_us;
+                    scrub_last_pts = Some(pts_us);
+
+                    let reached_target = pts_us + 25_000 >= target_us || is_eos_buf;
+                    let emit_instant_keyframe = jumped_to_keyframe && !keyframe_emitted;
+                    let should_convert = emit_instant_keyframe || reached_target;
+
+                    if !should_convert {
+                        unsafe {
+                            let _ =
+                                AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
+                        }
+                        continue;
+                    }
+
+                    let decoded_img = if let Some(ref rg) = reader_guard {
+                        unsafe {
+                            let _ =
+                                AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, true);
+                        }
+                        decode_image_reader_frame(
+                            rg.0,
+                            rotation,
+                            layout.color_space,
+                            Some(&mut yuv_pool),
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        let mut out_size = 0usize;
+                        let out_ptr = unsafe {
+                            AMediaCodec_getOutputBuffer(codec.raw, out_idx as usize, &mut out_size)
+                        };
+                        let img = if !out_ptr.is_null() && info.size > 0 {
+                            let off = info.offset.max(0) as usize;
+                            let end = off.saturating_add(info.size as usize).min(out_size);
+                            if end > off {
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(out_ptr.add(off), end - off)
+                                };
+                                decode_byte_buffer_frame(
+                                    slice,
+                                    layout,
+                                    rotation,
+                                    Some(&mut yuv_pool),
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        unsafe {
+                            let _ =
+                                AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
+                        }
+                        img
+                    };
+
+                    if let Some(image) = decoded_img {
+                        rendered_any_frame = true;
+                        keyframe_emitted = true;
+                        publish_frame(image, pts_us);
+                    }
+
+                    // Setelah keyframe instan tampil, hanya lanjut refine jika target di depan <= 2,4 dtk
+                    // dan tidak ada scrubbing baru yang meminta lompatan ke GOP lain.
+                    if reached_target
+                        || target_us <= pts_us + 45_000
+                        || target_us - pts_us > 2_400_000
+                    {
+                        break;
+                    }
+                    let newer_waiting = shared
+                        .state
+                        .lock()
+                        .map(|st| !st.scrubbing || st.scrub_seq != seen_scrub_seq)
+                        .unwrap_or(true);
+                    if newer_waiting {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // -----------------------------------------------------------------
+            // JALUR PUTAR NORMAL: konversi SEBELUM tunggu PTS + jangkar awal 00:00
+            // -----------------------------------------------------------------
+            let LoopStep::Play {
+                gen: cur_gen,
+                playing,
+                pos_us,
+            } = step
+            else {
+                continue;
+            };
+
+            scrub_gop_sync_pts = None;
+            scrub_last_pts = None;
 
             if cur_gen != seen_gen {
                 seen_gen = cur_gen;
                 unsafe {
                     let _ = AMediaExtractor_seekTo(ex.0, pos_us, SEEK_PREVIOUS_SYNC);
-                    let _ = AMediaCodec_flush(codec.0);
+                    let _ = AMediaCodec_flush(codec.raw);
                 }
                 input_eos = false;
                 output_eos = false;
@@ -1848,20 +2574,20 @@ mod android_imp {
                 force_show_one_frame = true;
             }
 
-            // 2. Suplai paket terkompresi ke dekoder
+            // 2. Suplai paket terkompresi ke dekoder dengan flag tersanitasi
             if !input_eos {
-                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.0, 2_000) };
+                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.raw, 1_500) };
                 if in_idx >= 0 {
                     let mut cap = 0usize;
                     let in_ptr =
-                        unsafe { AMediaCodec_getInputBuffer(codec.0, in_idx as usize, &mut cap) };
+                        unsafe { AMediaCodec_getInputBuffer(codec.raw, in_idx as usize, &mut cap) };
                     if !in_ptr.is_null() && cap > 0 {
                         let sample_size =
                             unsafe { AMediaExtractor_readSampleData(ex.0, in_ptr, cap) };
                         if sample_size < 0 {
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     0,
@@ -1872,10 +2598,12 @@ mod android_imp {
                             input_eos = true;
                         } else {
                             let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0) as u64;
-                            let flags = unsafe { AMediaExtractor_getSampleFlags(ex.0) };
+                            let flags = sanitize_extractor_flags_for_codec(unsafe {
+                                AMediaExtractor_getSampleFlags(ex.0)
+                            });
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     sample_size as usize,
@@ -1891,9 +2619,9 @@ mod android_imp {
 
             // 3. Ambil frame terdekode
             let mut info = AMediaCodecBufferInfo::default();
-            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 4_000) };
+            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.raw, &mut info, 3_000) };
             if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
-                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.0) };
+                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.raw) };
                 if !fmt_raw.is_null() {
                     let fmt = FormatGuard(fmt_raw);
                     layout = unsafe {
@@ -1907,16 +2635,15 @@ mod android_imp {
                     };
                 }
                 continue;
-            } else if out_idx == INFO_OUTPUT_BUFFERS_CHANGED || out_idx == INFO_TRY_AGAIN_LATER {
-                continue;
             } else if out_idx < 0 {
+                let _ = (INFO_OUTPUT_BUFFERS_CHANGED, INFO_TRY_AGAIN_LATER);
                 continue;
             }
 
             let is_eos_buf = (info.flags & BUFFER_FLAG_END_OF_STREAM) != 0;
             if info.size <= 0 {
                 unsafe {
-                    let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                    let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
                 }
                 if is_eos_buf {
                     output_eos = true;
@@ -1931,78 +2658,43 @@ mod android_imp {
 
             let pts_us = info.presentation_time_us;
 
-            // Lewati frame sebelum titik seek agar lompatan seekbar instan
+            // Lewati frame sebelum titik seek agar lompatan seekbar instan tanpa konversi sia-sia
             if let Some(target_us) = seek_skip_until_us {
                 if pts_us + 20_000 < target_us && !is_eos_buf {
                     unsafe {
-                        let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                        let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
                     }
                     continue;
                 }
                 seek_skip_until_us = None;
             }
 
-            // Sinkronisasi tempo terhadap PlaybackClock (bila sedang putar dan bukan frame pratinjau pertama)
-            if playing && !force_show_one_frame {
-                loop {
-                    if shared.stop.load(Ordering::Acquire) {
-                        unsafe {
-                            let _ =
-                                AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
-                        }
-                        return Ok(());
-                    }
-                    let (g, still_playing, now_pos, cur_speed) = {
-                        let st = shared.state.lock().unwrap();
-                        (
-                            st.clock.generation,
-                            st.clock.playing,
-                            st.clock.position_us_at(Instant::now()),
-                            st.clock.speed,
-                        )
-                    };
-                    if g != seen_gen || !still_playing {
-                        break;
-                    }
-                    let ahead_us = pts_us - now_pos;
-                    if ahead_us <= 6_000 {
-                        break;
-                    }
-                    let wall_wait_us =
-                        ((ahead_us as f64 / cur_speed.max(0.25) as f64) as u64).min(12_000);
+            // Jangan konversi frame yang sudah tertinggal jauh (> 120 ms di belakang jam) setelah start
+            if playing && !force_show_one_frame && rendered_any_frame && !is_eos_buf {
+                let (anchored, now_pos) = {
                     let st = shared.state.lock().unwrap();
-                    let _ = shared
-                        .cond
-                        .wait_timeout(st, Duration::from_micros(wall_wait_us.max(500)))
-                        .unwrap();
-                }
-
-                // Cek ulang jika seek terjadi selama menunggu
-                let (g_after, now_pos_after) = {
-                    let st = shared.state.lock().unwrap();
-                    (st.clock.generation, st.clock.position_us_at(Instant::now()))
+                    (st.startup_anchored, st.clock.position_us_at(Instant::now()))
                 };
-                if g_after != seen_gen {
+                if anchored && now_pos - pts_us > 120_000 {
                     unsafe {
-                        let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                        let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
                     }
                     continue;
                 }
-                // Drop frame yang sangat tertinggal (> 95 ms di belakang audio) agar A/V tetap sinkron
-                if now_pos_after - pts_us > 95_000 && rendered_any_frame && !is_eos_buf {
-                    unsafe {
-                        let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
-                    }
-                    continue;
-                }
-                let _ = speed;
             }
 
+            // Konversi YUV->RGBA & kembalikan buffer hardware ke dekoder SEBELUM menunggu PTS
+            // agar pipa dekoder MediaTek tidak pernah tersendat dan frame muncul tepat di VSync!
             let decoded_img = if let Some(ref rg) = reader_guard {
                 unsafe {
-                    let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, true);
+                    let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, true);
                 }
-                match decode_image_reader_frame(rg.0, rotation, layout.color_space) {
+                match decode_image_reader_frame(
+                    rg.0,
+                    rotation,
+                    layout.color_space,
+                    Some(&mut yuv_pool),
+                ) {
                     Ok(img) => img,
                     Err(()) => {
                         if !rendered_any_frame {
@@ -2014,7 +2706,7 @@ mod android_imp {
             } else {
                 let mut out_size = 0usize;
                 let out_ptr = unsafe {
-                    AMediaCodec_getOutputBuffer(codec.0, out_idx as usize, &mut out_size)
+                    AMediaCodec_getOutputBuffer(codec.raw, out_idx as usize, &mut out_size)
                 };
                 let img = if !out_ptr.is_null() && info.size > 0 {
                     let off = info.offset.max(0) as usize;
@@ -2022,7 +2714,7 @@ mod android_imp {
                     if end > off {
                         let slice =
                             unsafe { std::slice::from_raw_parts(out_ptr.add(off), end - off) };
-                        decode_byte_buffer_frame(slice, layout, rotation)
+                        decode_byte_buffer_frame(slice, layout, rotation, Some(&mut yuv_pool))
                     } else {
                         None
                     }
@@ -2030,23 +2722,76 @@ mod android_imp {
                     None
                 };
                 unsafe {
-                    let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                    let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
                 }
                 img
             };
 
+            // Jangkar jam pemutaran tepat saat frame pertama siap diputar agar 00:00..00:02 mulus
             if let Some(image) = decoded_img {
-                rendered_any_frame = true;
-                force_show_one_frame = false;
-                let seq = shared.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Ok(mut slot) = shared.latest_frame.lock() {
-                    *slot = Some(DecodedVideoFrame {
-                        image,
-                        pts_us,
-                        frame_seq: seq,
-                    });
+                let should_publish = if playing && !force_show_one_frame {
+                    // Kunci jangkar pada frame aktif pertama setelah start/seek agar 0 frame jatuh
+                    {
+                        let mut st = shared.state.lock().unwrap();
+                        if !st.startup_anchored && st.clock.generation == seen_gen && !st.scrubbing
+                        {
+                            st.clock.anchor_at(pts_us, Instant::now());
+                            st.startup_anchored = true;
+                        }
+                    }
+
+                    let mut aborted = false;
+                    loop {
+                        if shared.stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let (g, still_playing, is_scrub, now_pos, cur_speed) = {
+                            let st = shared.state.lock().unwrap();
+                            (
+                                st.clock.generation,
+                                st.clock.playing,
+                                st.scrubbing,
+                                st.clock.position_us_at(Instant::now()),
+                                st.clock.speed,
+                            )
+                        };
+                        if g != seen_gen || is_scrub {
+                            aborted = true;
+                            break;
+                        }
+                        if !still_playing {
+                            break;
+                        }
+                        let ahead_us = pts_us - now_pos;
+                        if ahead_us <= 4_000 {
+                            break;
+                        }
+                        let wall_wait_us =
+                            ((ahead_us as f64 / cur_speed.max(0.25) as f64) as u64).min(10_000);
+                        let st = shared.state.lock().unwrap();
+                        let _ = shared
+                            .cond
+                            .wait_timeout(st, Duration::from_micros(wall_wait_us.max(400)))
+                            .unwrap();
+                    }
+                    !aborted
+                } else {
+                    if playing {
+                        let mut st = shared.state.lock().unwrap();
+                        if !st.startup_anchored && st.clock.generation == seen_gen && !st.scrubbing
+                        {
+                            st.clock.anchor_at(pts_us, Instant::now());
+                            st.startup_anchored = true;
+                        }
+                    }
+                    true
+                };
+
+                if should_publish {
+                    rendered_any_frame = true;
+                    force_show_one_frame = false;
+                    publish_frame(image, pts_us);
                 }
-                shared.ctx.request_repaint();
             }
 
             if is_eos_buf {
@@ -2070,11 +2815,23 @@ mod android_imp {
         init_ch: i32,
         shared: Arc<PlayerShared>,
     ) {
+        // Hubungkan thread ke JVM SEKALI saja untuk seluruh pemutaran (0 alokasi Thread/detik!)
+        let _jni_guard = attach_jni_thread_for_scope();
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+
         let Ok(ex) = open_extractor_for_uri(&uri) else {
             return;
         };
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         if unsafe { AMediaExtractor_selectTrack(ex.0, track_idx) } != AMEDIA_OK {
             return;
+        }
+        unsafe {
+            let _ = AMediaExtractor_seekTo(ex.0, 0, SEEK_PREVIOUS_SYNC);
         }
         let track_fmt_raw = unsafe { AMediaExtractor_getTrackFormat(ex.0, track_idx) };
         if track_fmt_raw.is_null() {
@@ -2089,21 +2846,27 @@ mod android_imp {
         if codec_raw.is_null() {
             return;
         }
-        let codec = CodecGuard(codec_raw);
+        let mut codec = CodecGuard::new(codec_raw);
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         if unsafe {
-            AMediaCodec_configure(codec.0, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0)
+            AMediaCodec_configure(codec.raw, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0)
         } != AMEDIA_OK
         {
             return;
         }
-        if unsafe { AMediaCodec_start(codec.0) } != AMEDIA_OK {
+        if unsafe { AMediaCodec_start(codec.raw) } != AMEDIA_OK {
             return;
         }
+        codec.started = true;
 
         let mut sample_rate = init_sr.clamp(8000, 192000) as u32;
         let mut channels = init_ch.clamp(1, 8) as usize;
         let mut is_float_pcm = false;
-        let mut audio_track = AndroidAudioTrack::new(sample_rate, channels.min(2) as u16).ok();
+        // Buat AudioTrack secara malas tepat saat format akhir (termasuk HE-AAC 44100 Hz)
+        // keluar dari dekoder agar tidak pernah membuat/menghapus AudioTrack 22050 Hz sia-sia!
+        let mut audio_track: Option<AndroidAudioTrack> = None;
         let mut track_playing = false;
         let mut applied_muted = false;
         let mut applied_speed = 1.0_f32;
@@ -2114,38 +2877,42 @@ mod android_imp {
         let mut first_audio_pts_us: Option<i64> = None;
         let mut base_head_frames: u32 = 0;
         let mut pcm_scratch: Vec<u8> = Vec::with_capacity(16_384);
-
-        let initially_playing = shared
-            .state
-            .lock()
-            .map(|st| st.clock.playing)
-            .unwrap_or(false);
-        if initially_playing {
-            if let Some(ref tr) = audio_track {
-                tr.play();
-                track_playing = true;
-                base_head_frames = tr.playback_head_frames();
-            }
-        }
+        let mut pending_prime_pcm: Option<(i64, Vec<u8>)> = None;
 
         while !shared.stop.load(Ordering::Acquire) {
-            let (cur_gen, playing, pos_us, muted, speed) = {
+            let (cur_gen, playing, scrubbing, pos_us, muted, speed) = {
                 let mut st = shared.state.lock().unwrap();
                 loop {
                     if shared.stop.load(Ordering::Acquire) {
                         return;
+                    }
+                    if st.scrubbing {
+                        if track_playing {
+                            if let Some(ref tr) = audio_track {
+                                tr.pause();
+                                tr.flush();
+                            }
+                            track_playing = false;
+                        }
+                        st = shared.cond.wait(st).unwrap();
+                        continue;
                     }
                     let now = Instant::now();
                     if st.clock.generation != seen_gen {
                         break (
                             st.clock.generation,
                             st.clock.playing,
+                            false,
                             st.clock.position_us_at(now),
                             st.muted,
                             st.clock.speed,
                         );
                     }
-                    if !st.clock.playing || output_eos {
+                    // Izinkan pra-pemanasan format HE-AAC & AudioTrack selama animasi buka awal
+                    // (sebelum buffer pertama siap) agar saat play dimulai audio langsung 0 ms siap!
+                    let need_preprime =
+                        audio_track.is_none() && pending_prime_pcm.is_none() && !output_eos;
+                    if (!st.clock.playing && !need_preprime) || output_eos {
                         if track_playing {
                             if let Some(ref tr) = audio_track {
                                 tr.pause();
@@ -2158,6 +2925,7 @@ mod android_imp {
                     break (
                         st.clock.generation,
                         st.clock.playing,
+                        false,
                         st.clock.position_us_at(now),
                         st.muted,
                         st.clock.speed,
@@ -2165,8 +2933,13 @@ mod android_imp {
                 }
             };
 
+            if scrubbing {
+                continue;
+            }
+
             if cur_gen != seen_gen {
                 seen_gen = cur_gen;
+                pending_prime_pcm = None;
                 if let Some(ref tr) = audio_track {
                     tr.pause();
                     tr.flush();
@@ -2175,7 +2948,7 @@ mod android_imp {
                 }
                 unsafe {
                     let _ = AMediaExtractor_seekTo(ex.0, pos_us, SEEK_PREVIOUS_SYNC);
-                    let _ = AMediaCodec_flush(codec.0);
+                    let _ = AMediaCodec_flush(codec.raw);
                 }
                 input_eos = false;
                 output_eos = false;
@@ -2201,23 +2974,50 @@ mod android_imp {
                 }
             }
 
-            if !playing {
+            // Kirim PCM pertama yang sempat dipra-dekode segera begitu status menjadi `playing`
+            if playing {
+                if let Some((prime_pts, prime_bytes)) = pending_prime_pcm.take() {
+                    if audio_track.is_none() {
+                        audio_track =
+                            AndroidAudioTrack::new(sample_rate, channels.min(2) as u16).ok();
+                        if let Some(ref tr) = audio_track {
+                            tr.set_volume(if applied_muted { 0.0 } else { 1.0 });
+                            if (applied_speed - 1.0).abs() > 0.01 {
+                                tr.set_speed(applied_speed);
+                            }
+                            tr.play();
+                            track_playing = true;
+                            base_head_frames = tr.playback_head_frames();
+                        }
+                    }
+                    if let Some(ref tr) = audio_track {
+                        if first_audio_pts_us.is_none() {
+                            first_audio_pts_us = Some(prime_pts);
+                            base_head_frames = tr.playback_head_frames();
+                        }
+                        write_pcm_nonblocking_interruptible(tr, &prime_bytes, seen_gen, &shared);
+                    }
+                }
+            }
+
+            let prepriming = !playing;
+            if prepriming && audio_track.is_some() && pending_prime_pcm.is_some() {
                 continue;
             }
 
             if !input_eos {
-                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.0, 2_000) };
+                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.raw, 2_000) };
                 if in_idx >= 0 {
                     let mut cap = 0usize;
                     let in_ptr =
-                        unsafe { AMediaCodec_getInputBuffer(codec.0, in_idx as usize, &mut cap) };
+                        unsafe { AMediaCodec_getInputBuffer(codec.raw, in_idx as usize, &mut cap) };
                     if !in_ptr.is_null() && cap > 0 {
                         let sample_size =
                             unsafe { AMediaExtractor_readSampleData(ex.0, in_ptr, cap) };
                         if sample_size < 0 {
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     0,
@@ -2228,10 +3028,12 @@ mod android_imp {
                             input_eos = true;
                         } else {
                             let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0) as u64;
-                            let flags = unsafe { AMediaExtractor_getSampleFlags(ex.0) };
+                            let flags = sanitize_extractor_flags_for_codec(unsafe {
+                                AMediaExtractor_getSampleFlags(ex.0)
+                            });
                             unsafe {
                                 let _ = AMediaCodec_queueInputBuffer(
-                                    codec.0,
+                                    codec.raw,
                                     in_idx as usize,
                                     0,
                                     sample_size as usize,
@@ -2246,9 +3048,9 @@ mod android_imp {
             }
 
             let mut info = AMediaCodecBufferInfo::default();
-            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 4_000) };
+            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.raw, &mut info, 3_000) };
             if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
-                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.0) };
+                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.raw) };
                 if !fmt_raw.is_null() {
                     let fmt = FormatGuard(fmt_raw);
                     let new_sr = unsafe { fmt_get_i32(fmt.0, c"sample-rate") }
@@ -2274,8 +3076,10 @@ mod android_imp {
                             if (applied_speed - 1.0).abs() > 0.01 {
                                 tr.set_speed(applied_speed);
                             }
-                            tr.play();
-                            track_playing = true;
+                            if playing {
+                                tr.play();
+                                track_playing = true;
+                            }
                             base_head_frames = tr.playback_head_frames();
                         }
                     } else {
@@ -2283,9 +3087,8 @@ mod android_imp {
                     }
                 }
                 continue;
-            } else if out_idx == INFO_OUTPUT_BUFFERS_CHANGED || out_idx == INFO_TRY_AGAIN_LATER {
-                continue;
             } else if out_idx < 0 {
+                let _ = (INFO_OUTPUT_BUFFERS_CHANGED, INFO_TRY_AGAIN_LATER);
                 continue;
             }
 
@@ -2297,7 +3100,7 @@ mod android_imp {
                 skip_until_us = None;
                 let mut out_size = 0usize;
                 let out_ptr = unsafe {
-                    AMediaCodec_getOutputBuffer(codec.0, out_idx as usize, &mut out_size)
+                    AMediaCodec_getOutputBuffer(codec.raw, out_idx as usize, &mut out_size)
                 };
                 if !out_ptr.is_null() {
                     let off = info.offset.max(0) as usize;
@@ -2311,36 +3114,52 @@ mod android_imp {
                             is_float_pcm,
                             &mut pcm_scratch,
                         );
-                        if first_audio_pts_us.is_none() {
-                            first_audio_pts_us = Some(pts_us);
+                        if prepriming {
+                            pending_prime_pcm = Some((pts_us, pcm_scratch.clone()));
+                        } else {
+                            if audio_track.is_none() {
+                                audio_track =
+                                    AndroidAudioTrack::new(sample_rate, channels.min(2) as u16)
+                                        .ok();
+                                if let Some(ref tr) = audio_track {
+                                    tr.set_volume(if applied_muted { 0.0 } else { 1.0 });
+                                    if (applied_speed - 1.0).abs() > 0.01 {
+                                        tr.set_speed(applied_speed);
+                                    }
+                                    tr.play();
+                                    track_playing = true;
+                                    base_head_frames = tr.playback_head_frames();
+                                }
+                            }
                             if let Some(ref tr) = audio_track {
-                                base_head_frames = tr.playback_head_frames();
-                            }
-                        }
-                        if let Some(ref tr) = audio_track {
-                            for chunk in pcm_scratch.chunks(4096) {
-                                if shared.stop.load(Ordering::Acquire) {
-                                    break;
+                                if first_audio_pts_us.is_none() {
+                                    first_audio_pts_us = Some(pts_us);
+                                    base_head_frames = tr.playback_head_frames();
                                 }
-                                let (g_now, playing_now) = {
-                                    let st = shared.state.lock().unwrap();
-                                    (st.clock.generation, st.clock.playing)
-                                };
-                                if g_now != seen_gen || !playing_now {
-                                    break;
-                                }
-                                let _ = tr.write_pcm16(chunk);
-                            }
+                                write_pcm_nonblocking_interruptible(
+                                    tr,
+                                    &pcm_scratch,
+                                    seen_gen,
+                                    &shared,
+                                );
 
-                            if let Some(start_pts) = first_audio_pts_us {
-                                let head = tr.playback_head_frames();
-                                let played_frames = head.wrapping_sub(base_head_frames) as u64;
-                                if played_frames > 0 && sample_rate > 0 {
-                                    let heard_us = start_pts
-                                        + ((played_frames * 1_000_000) / sample_rate as u64) as i64;
-                                    if let Ok(mut st) = shared.state.lock() {
-                                        if st.clock.generation == seen_gen {
-                                            st.clock.sync_from_audio(heard_us, Instant::now());
+                                // Hanya selaraskan jam dari AudioTrack setelah aliran audio stabil
+                                // (>= 66 ms) & jangkar awal aktif agar jam tidak ditarik mundur!
+                                if let Some(start_pts) = first_audio_pts_us {
+                                    let head = tr.playback_head_frames();
+                                    let played_frames = head.wrapping_sub(base_head_frames) as u64;
+                                    let min_stable_frames = (sample_rate as u64 / 15).max(512);
+                                    if played_frames >= min_stable_frames && sample_rate > 0 {
+                                        let heard_us = start_pts
+                                            + ((played_frames * 1_000_000) / sample_rate as u64)
+                                                as i64;
+                                        if let Ok(mut st) = shared.state.lock() {
+                                            if st.clock.generation == seen_gen
+                                                && !st.scrubbing
+                                                && (st.startup_anchored || !st.info.has_video)
+                                            {
+                                                st.clock.sync_from_audio(heard_us, Instant::now());
+                                            }
                                         }
                                     }
                                 }
@@ -2351,7 +3170,7 @@ mod android_imp {
             }
 
             unsafe {
-                let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                let _ = AMediaCodec_releaseOutputBuffer(codec.raw, out_idx as usize, false);
             }
 
             if is_eos_buf {
@@ -2361,6 +3180,37 @@ mod android_imp {
                 if shared.check_eos_locked(&mut st, Instant::now()) {
                     output_eos = false;
                 }
+            }
+        }
+    }
+
+    fn write_pcm_nonblocking_interruptible(
+        tr: &AndroidAudioTrack,
+        pcm: &[u8],
+        seen_gen: u64,
+        shared: &Arc<PlayerShared>,
+    ) {
+        let mut offset = 0usize;
+        while offset < pcm.len() && !shared.stop.load(Ordering::Acquire) {
+            let (g_now, playing_now, scrubbing_now) = {
+                let st = shared.state.lock().unwrap();
+                (st.clock.generation, st.clock.playing, st.scrubbing)
+            };
+            if g_now != seen_gen || !playing_now || scrubbing_now {
+                break;
+            }
+            let end = (offset + 4096).min(pcm.len());
+            let written = tr.write_pcm16_nonblocking(&pcm[offset..end]);
+            if written > 0 {
+                offset += written as usize;
+            } else if written == 0 {
+                let st = shared.state.lock().unwrap();
+                let _ = shared
+                    .cond
+                    .wait_timeout(st, Duration::from_millis(4))
+                    .unwrap();
+            } else {
+                break;
             }
         }
     }
@@ -2576,5 +3426,36 @@ mod tests {
         let l = i16::from_le_bytes([out[0], out[1]]);
         let r = i16::from_le_bytes([out[2], out[3]]);
         assert!(l > 16000 && r < -16000);
+    }
+
+    #[test]
+    fn sanitize_extractor_flags_keeps_only_keyframe_bit() {
+        assert_eq!(sanitize_extractor_flags_for_codec(0), 0);
+        assert_eq!(sanitize_extractor_flags_for_codec(1), 1);
+        // Bit 2 (ENCRYPTED) & bit 4 (PARTIAL_FRAME) tidak boleh lolos ke AMediaCodec!
+        assert_eq!(sanitize_extractor_flags_for_codec(2), 0);
+        assert_eq!(sanitize_extractor_flags_for_codec(4), 0);
+        assert_eq!(sanitize_extractor_flags_for_codec(7), 1);
+    }
+
+    #[test]
+    fn scrub_forward_decision_handles_gop_boundaries_cleanly() {
+        assert!(!should_scrub_decode_forward(None, 500_000));
+        assert!(should_scrub_decode_forward(Some(1_000_000), 1_500_000));
+        assert!(should_scrub_decode_forward(Some(1_000_000), 2_800_000));
+        // Mundur atau lompatan jauh (> 1,8 detik) wajib seek keyframe baru
+        assert!(!should_scrub_decode_forward(Some(2_000_000), 1_500_000));
+        assert!(!should_scrub_decode_forward(Some(1_000_000), 5_000_000));
+    }
+
+    #[test]
+    fn playback_clock_anchor_and_scrub_preview_clamp_cleanly() {
+        let t0 = Instant::now();
+        let mut clock = PlaybackClock::new(10_000_000);
+        clock.anchor_at(2_000_000, t0);
+        assert_eq!(clock.position_us_at(t0), 2_000_000);
+        assert_eq!(clock.set_scrub_preview(15_000_000, t0), 10_000_000);
+        assert_eq!(clock.set_scrub_preview(-500, t0), 0);
+        assert!(!clock.ended);
     }
 }

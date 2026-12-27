@@ -2493,8 +2493,8 @@ fn show_android_download_card(
                         ui.set_min_height(row_h);
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        let (trect, _) =
-                            ui.allocate_exact_size(vec2(info_w, title_h), Sense::hover());
+                        let (trect, title_resp) =
+                            ui.allocate_exact_size(vec2(info_w, title_h), Sense::click());
                         ui.painter()
                             .galley(trect.min, title_galley.clone(), colors.text_primary);
                         ui.painter().galley(
@@ -2502,6 +2502,17 @@ fn show_android_download_card(
                             title_galley,
                             colors.text_primary,
                         );
+                        if title_resp.clicked() {
+                            if is_gallery_photo_card {
+                                if let Some(open_gal) = make_gallery_action() {
+                                    action = open_gal;
+                                }
+                            } else if is_completed {
+                                if let Some(path) = task.output_path.as_ref() {
+                                    action = make_video_or_file_action(path);
+                                }
+                            }
+                        }
 
                         ui.add_space(3.0);
                         ui.add(

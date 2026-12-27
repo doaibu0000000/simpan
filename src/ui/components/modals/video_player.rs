@@ -207,8 +207,9 @@ pub struct VideoPlayerState {
     chrome_alpha: f32,
     pending_autoplay: bool,
     scrubbing: bool,
+    scrub_was_playing: bool,
     scrub_target_us: i64,
-    last_live_scrub_time: f64,
+    last_scrub_sent_us: i64,
     dismiss_drag: Vec2,
     dismiss_vel_y: f32,
     dismiss_returning: bool,
@@ -253,8 +254,9 @@ impl VideoPlayerState {
             chrome_alpha: 0.0,
             pending_autoplay: false,
             scrubbing: false,
+            scrub_was_playing: false,
             scrub_target_us: 0,
-            last_live_scrub_time: 0.0,
+            last_scrub_sent_us: -1,
             dismiss_drag: Vec2::ZERO,
             dismiss_vel_y: 0.0,
             dismiss_returning: false,
@@ -364,8 +366,9 @@ impl VideoPlayerState {
         let defer_playback = origin_rect.is_some() && !is_audio_only;
         self.pending_autoplay = defer_playback;
         self.scrubbing = false;
+        self.scrub_was_playing = false;
         self.scrub_target_us = 0;
-        self.last_live_scrub_time = 0.0;
+        self.last_scrub_sent_us = -1;
         self.dismiss_drag = Vec2::ZERO;
         self.dismiss_vel_y = 0.0;
         self.dismiss_returning = false;
@@ -396,13 +399,16 @@ impl VideoPlayerState {
         matches!(self.transition, TransitionPhase::Closing { .. })
     }
 
-    /// Memulai animasi tutup hero yang mulus dan langsung menghentikan suara.
+    /// Memulai animasi tutup hero yang mulus dan langsung melepas audio & dekoder secara asinkron.
     pub fn begin_close(&mut self) {
         if !self.open {
             return;
         }
-        // Hentikan audio & dekoder seketika agar suara tidak tertinggal selama 180 ms animasi tutup
-        self.pause_playback();
+        // Lepas dekoder & AudioTrack di thread latar belakang seketika agar UI nol lag/deadlock
+        // sambil frame terakhir yang sudah tergambar tetap menyusut mulus kembali ke kartu.
+        self.stop_player_only();
+        self.scrubbing = false;
+        self.pending_autoplay = false;
         if matches!(self.transition, TransitionPhase::Closing { .. }) {
             return;
         }
@@ -434,12 +440,14 @@ impl VideoPlayerState {
         self.chrome_alpha = 0.0;
         self.pending_autoplay = false;
         self.scrubbing = false;
+        self.scrub_was_playing = false;
+        self.last_scrub_sent_us = -1;
         self.seek_feedback = None;
     }
 
     fn stop_player_only(&mut self) {
-        if let Some(mut p) = self.player.take() {
-            p.stop();
+        if let Some(p) = self.player.take() {
+            p.stop_async();
         }
     }
 
@@ -688,7 +696,7 @@ pub fn show_video_player_modal(
     Area::new(Id::new("simpan_fullscreen_video_player"))
         .order(Order::Tooltip)
         .fixed_pos(screen.min)
-        .interactable(true)
+        .interactable(closing_state.is_none())
         .show(ctx, |ui| {
             ui.set_min_size(screen.size());
             ui.set_max_size(screen.size());
@@ -1127,31 +1135,45 @@ pub fn show_video_player_modal(
                     },
                 );
 
-                if chrome_interactive
-                    && (seek_resp.is_pointer_button_down_on() || seek_resp.dragged())
-                {
+                let pointer_down = ctx.input(|i| i.pointer.primary_down());
+                let pointer_pos = ctx.pointer_interact_pos();
+                let start_or_continue_scrub = chrome_interactive
+                    && ((state.scrubbing && pointer_down)
+                        || seek_resp.is_pointer_button_down_on()
+                        || seek_resp.dragged());
+
+                if start_or_continue_scrub {
                     chrome_consumed_pointer = true;
                     state.controls_last_touch = now;
-                    if let Some(pos) = ctx.pointer_interact_pos() {
+                    if !state.scrubbing {
+                        state.scrubbing = true;
+                        state.scrub_was_playing = effective_playing && !snap.ended;
+                        state.pending_autoplay = false;
+                        state.last_scrub_sent_us = -1;
+                    }
+                    if let Some(pos) = pointer_pos {
                         let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
                         let target = (t as f64 * dur_us as f64).round() as i64;
-                        state.scrubbing = true;
                         state.scrub_target_us = target;
-                        if now - state.last_live_scrub_time >= 0.08 {
-                            state.last_live_scrub_time = now;
+                        if target != state.last_scrub_sent_us {
+                            state.last_scrub_sent_us = target;
                             if let Some(ref p) = state.player {
-                                p.seek_to_us(target);
+                                p.begin_or_update_scrub(target);
                             }
                         }
                     }
+                    ctx.request_repaint();
                 } else if state.scrubbing {
                     chrome_consumed_pointer = true;
                     let target = state.scrub_target_us;
+                    let resume = state.scrub_was_playing;
                     state.scrubbing = false;
+                    state.last_scrub_sent_us = -1;
                     state.controls_last_touch = now;
                     if let Some(ref p) = state.player {
-                        p.seek_to_us(target);
+                        p.finish_scrub(target, resume);
                     }
+                    ctx.request_repaint();
                 } else if chrome_interactive && seek_resp.clicked() {
                     chrome_consumed_pointer = true;
                     if let Some(pos) = seek_resp.interact_pointer_pos() {

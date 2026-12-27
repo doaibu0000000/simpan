@@ -398,8 +398,7 @@ impl AndroidSoftwareHost {
 
     fn handle_android_back(&mut self) {
         let now = Instant::now();
-        let has_focused_input = self.egui_ctx.memory(|m| m.focused().is_some());
-        if self.os_ime_visible || self.ime_requested || has_focused_input {
+        if self.os_ime_visible || self.ime_requested {
             self.clear_egui_focus();
             self.request_hide_soft_input(now);
             if let Some(window) = &self.window {
@@ -412,6 +411,14 @@ impl AndroidSoftwareHost {
             .as_mut()
             .is_some_and(SimpanApp::dismiss_active_android_overlay)
         {
+            self.clear_egui_focus();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+        if self.egui_ctx.memory(|m| m.focused().is_some()) {
+            self.clear_egui_focus();
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
