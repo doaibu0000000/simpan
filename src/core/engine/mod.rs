@@ -55,7 +55,7 @@ impl EngineError {
                 "Konten ini dibatasi berdasarkan wilayah oleh platform sumber.".to_string()
             }
             EngineError::MediaUnavailable => {
-                "Media tidak tersedia, tidak memiliki video (hanya foto/teks), atau tautan sudah dihapus.".to_string()
+                "Media tidak tersedia, bersifat privat, atau tautan sudah dihapus.".to_string()
             }
             EngineError::RateLimited => {
                 "Platform membatasi akses anonim sementara (HTTP 429 / rate-limit). Tunggu sebentar, ganti jaringan, atau aktifkan Browser Cookies di Settings (Advanced).".to_string()

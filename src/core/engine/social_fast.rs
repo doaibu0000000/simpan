@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::core::engine::metadata::{
-    is_allowed_meta_cdn_video_url, parse_public_threads_html, RawYtDlpFormat, RawYtDlpMetadata,
+    is_allowed_meta_cdn_image_url, is_allowed_meta_cdn_video_url, parse_public_threads_html,
+    RawYtDlpFormat, RawYtDlpMetadata,
 };
 use crate::core::http::{build_http_agent, build_platform_tls_config};
 #[cfg(not(target_os = "android"))]
@@ -405,6 +406,58 @@ fn extract_json_u64_field(haystack: &str, key: &str) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()
+}
+
+fn infer_image_ext(url: &str) -> &'static str {
+    let low = url.to_ascii_lowercase();
+    let path_part = low.split('?').next().unwrap_or(&low);
+    if path_part.ends_with(".png") || low.contains("format=png") {
+        "png"
+    } else if path_part.ends_with(".webp") || low.contains("format=webp") {
+        "webp"
+    } else {
+        "jpg"
+    }
+}
+
+fn make_photo_format(
+    format_id: String,
+    url: String,
+    idx: usize,
+    total: usize,
+    width: Option<u32>,
+    height: Option<u32>,
+    http_headers: HashMap<String, String>,
+) -> RawYtDlpFormat {
+    let note = if total > 1 {
+        format!("Foto {}/{total}", idx + 1)
+    } else {
+        "Foto asli".to_string()
+    };
+    RawYtDlpFormat {
+        format_id,
+        ext: Some(infer_image_ext(&url).to_string()),
+        protocol: Some("https".to_string()),
+        format_note: Some(note.clone()),
+        resolution: Some(note),
+        width,
+        height,
+        vcodec: Some("image".to_string()),
+        acodec: Some("none".to_string()),
+        url: Some(url),
+        http_headers,
+        ..Default::default()
+    }
+}
+
+fn canonical_media_path_key(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(ToString::to_string))
+        })
+        .unwrap_or_else(|| url.to_string())
 }
 
 // ============================================================================
@@ -1679,17 +1732,301 @@ fn fetch_instagram_fast_blocking(
     // Jika token sesi anonim kedaluwarsa, segarkan 1 kali lalu coba ulang
     if use_global_cache {
         if let Some(refreshed) = get_or_fetch_ig_session(agent, true, true) {
-            return call_ig_polaris_graphql(
-                agent,
-                &refreshed,
-                &media_id,
-                &shortcode,
-                &effective_url,
+            if let Some(meta) =
+                call_ig_polaris_graphql(agent, &refreshed, &media_id, &shortcode, &effective_url)
+            {
+                return Some(meta);
+            }
+        }
+    }
+
+    // Lapis 2: Halaman publik `/embed/captioned/` (sering lolos untuk foto & carousel `/p/` saat GraphQL dibatasi)
+    if let Some(meta) = fetch_instagram_embed_fallback(agent, &shortcode, &effective_url) {
+        return Some(meta);
+    }
+
+    // Lapis 3: HTML publik halaman post (`og:video` / `og:image`)
+    fetch_instagram_public_html_fallback(agent, &shortcode, &effective_url)
+}
+
+fn fetch_instagram_embed_fallback(
+    agent: &ureq::Agent,
+    shortcode: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let embed_url = format!("https://www.instagram.com/p/{shortcode}/embed/captioned/");
+    let resp = agent
+        .get(&embed_url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Sec-Fetch-Dest", "iframe")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Referer", "https://www.instagram.com/")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
+    parse_instagram_embed_html(&html, shortcode, normalized_url)
+}
+
+fn fetch_instagram_public_html_fallback(
+    agent: &ureq::Agent,
+    shortcode: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let resp = agent
+        .get(normalized_url)
+        .header("User-Agent", MOBILE_BROWSER_USER_AGENT)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
+    parse_instagram_embed_html(&html, shortcode, normalized_url)
+}
+
+/// Mem-parsing HTML halaman publik / embed Instagram (`gql_data` / `shortcode_media` /
+/// `EmbeddedMediaImage` / `og:video` / `og:image`) sebagai lapisan cadangan untuk foto, carousel,
+/// maupun video publik Instagram.
+pub fn parse_instagram_embed_html(
+    html: &str,
+    shortcode: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+
+    // 1. Cari JSON tersemat `contextJSON` atau `shortcode_media` di dalam skrip embed
+    let unescaped = if html.contains("\\\"shortcode_media\\\"") {
+        html.replace("\\\\/", "/")
+            .replace("\\/", "/")
+            .replace("\\\"", "\"")
+            .replace("\\u0026", "&")
+    } else {
+        html.replace("\\/", "/").replace("\\u0026", "&")
+    };
+
+    let mut video_urls: Vec<String> = Vec::new();
+    let mut photo_urls: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    let mut seen_photo_keys: Vec<String> = Vec::new();
+
+    fn push_ig_photo(
+        photo_urls: &mut Vec<(String, Option<u32>, Option<u32>)>,
+        seen_keys: &mut Vec<String>,
+        raw_u: String,
+        w: Option<u32>,
+        h: Option<u32>,
+    ) {
+        let cleaned = decode_basic_html_entities(raw_u.trim());
+        if !is_allowed_meta_cdn_image_url(&cleaned) {
+            return;
+        }
+        let key = canonical_media_path_key(&cleaned);
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            photo_urls.push((cleaned, w, h));
+        }
+    }
+
+    // Ekstrak seluruh `video_url` valid dari `shortcode_media` / `edge_sidecar_to_children`
+    let mut cur = 0usize;
+    while let Some(rel) = unescaped[cur..].find("\"video_url\":\"") {
+        let start = cur + rel + "\"video_url\":\"".len();
+        if let Some(end) = unescaped[start..].find('"') {
+            let candidate = unescaped[start..start + end].trim().to_string();
+            if is_allowed_meta_cdn_video_url(&candidate) && !video_urls.contains(&candidate) {
+                video_urls.push(candidate);
+            }
+            cur = start + end + 1;
+        } else {
+            break;
+        }
+    }
+
+    // Jika ada `edge_sidecar_to_children`, ambil semua `display_url` anak carousel
+    if let Some(sidecar_pos) = unescaped.find("\"edge_sidecar_to_children\"") {
+        let mut s_cur = sidecar_pos;
+        let s_limit = (sidecar_pos + 120_000).min(unescaped.len());
+        let mut safe_limit = s_limit;
+        while safe_limit > s_cur && !unescaped.is_char_boundary(safe_limit) {
+            safe_limit -= 1;
+        }
+        let slice = &unescaped[s_cur..safe_limit];
+        s_cur = 0;
+        while let Some(rel) = slice[s_cur..].find("\"display_url\":\"") {
+            let start = s_cur + rel + "\"display_url\":\"".len();
+            if let Some(end) = slice[start..].find('"') {
+                push_ig_photo(
+                    &mut photo_urls,
+                    &mut seen_photo_keys,
+                    slice[start..start + end].to_string(),
+                    None,
+                    None,
+                );
+                s_cur = start + end + 1;
+            } else {
+                break;
+            }
+        }
+    } else if let Some(rel) = unescaped.find("\"display_url\":\"") {
+        let start = rel + "\"display_url\":\"".len();
+        if let Some(end) = unescaped[start..].find('"') {
+            push_ig_photo(
+                &mut photo_urls,
+                &mut seen_photo_keys,
+                unescaped[start..start + end].to_string(),
+                None,
+                None,
             );
         }
     }
 
-    None
+    // Cek tag `<img class="EmbeddedMediaImage" ... src="...">` bila blok JSON tidak muncul
+    if photo_urls.is_empty() && video_urls.is_empty() {
+        if let Some(cls_pos) = html.find("EmbeddedMediaImage") {
+            let tag_start = html[..cls_pos].rfind("<img").unwrap_or(cls_pos);
+            if let Some(tag_end_rel) = html[tag_start..].find('>') {
+                let tag = &html[tag_start..tag_start + tag_end_rel + 1];
+                if let Some(src_pos) = tag.find("src=\"") {
+                    let s = &tag[src_pos + 5..];
+                    if let Some(end_q) = s.find('"') {
+                        push_ig_photo(
+                            &mut photo_urls,
+                            &mut seen_photo_keys,
+                            s[..end_q].to_string(),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback terakhir: meta tag `og:video` / `og:image`
+    if video_urls.is_empty() {
+        for prop in ["og:video:secure_url", "og:video"] {
+            if let Some(v) = extract_meta_content(html, prop) {
+                if is_allowed_meta_cdn_video_url(&v) && !video_urls.contains(&v) {
+                    video_urls.push(v);
+                }
+            }
+        }
+    }
+    if photo_urls.is_empty() && video_urls.is_empty() {
+        for prop in ["og:image", "twitter:image"] {
+            if let Some(img) = extract_meta_content(html, prop) {
+                push_ig_photo(&mut photo_urls, &mut seen_photo_keys, img, None, None);
+            }
+        }
+    }
+
+    if video_urls.is_empty() && photo_urls.is_empty() {
+        return None;
+    }
+
+    let raw_title = extract_meta_content(html, "og:title")
+        .or_else(|| extract_json_string_field(&unescaped, "accessibility_caption"))
+        .map(|t| {
+            t.trim_end_matches(" | Instagram")
+                .trim_end_matches(" • Instagram")
+                .trim()
+                .to_string()
+        })
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("instagram"));
+
+    let username = extract_json_string_field(&unescaped, "username")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if !video_urls.is_empty() {
+        let formats: Vec<RawYtDlpFormat> = video_urls
+            .into_iter()
+            .enumerate()
+            .map(|(idx, url)| RawYtDlpFormat {
+                format_id: format!("ig-embed-{idx}"),
+                ext: Some("mp4".to_string()),
+                protocol: Some("https".to_string()),
+                vcodec: Some("avc1".to_string()),
+                acodec: Some("mp4a".to_string()),
+                url: Some(url),
+                http_headers: headers.clone(),
+                ..Default::default()
+            })
+            .collect();
+        return Some(RawYtDlpMetadata {
+            id: shortcode.to_string(),
+            title: raw_title.or_else(|| {
+                username
+                    .as_deref()
+                    .map(|u| format!("Video oleh @{u}"))
+                    .or_else(|| Some(format!("Postingan Instagram {shortcode}")))
+            }),
+            webpage_url: Some(normalized_url.to_string()),
+            original_url: Some(normalized_url.to_string()),
+            uploader: username.clone(),
+            uploader_id: username,
+            thumbnail: photo_urls.first().map(|(u, _, _)| u.clone()),
+            ext: Some("mp4".to_string()),
+            extractor: Some("Instagram".to_string()),
+            extractor_key: Some("Instagram".to_string()),
+            is_live: Some(false),
+            formats,
+            ..Default::default()
+        });
+    }
+
+    let total = photo_urls.len();
+    let thumbnail = photo_urls.first().map(|(u, _, _)| u.clone());
+    let formats: Vec<RawYtDlpFormat> = photo_urls
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (url, w, h))| {
+            make_photo_format(
+                format!("ig-photo-{}", idx + 1),
+                url,
+                idx,
+                total,
+                w,
+                h,
+                headers.clone(),
+            )
+        })
+        .collect();
+
+    Some(RawYtDlpMetadata {
+        id: shortcode.to_string(),
+        title: raw_title.or_else(|| {
+            username
+                .as_deref()
+                .map(|u| format!("Foto oleh @{u}"))
+                .or_else(|| Some(format!("Foto Instagram {shortcode}")))
+        }),
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        uploader: username.clone(),
+        uploader_id: username,
+        duration: None,
+        thumbnail,
+        ext: Some("jpg".to_string()),
+        extractor: Some("Instagram".to_string()),
+        extractor_key: Some("Instagram".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    })
 }
 
 fn extract_ig_video_formats(
@@ -1755,36 +2092,80 @@ fn extract_ig_video_formats(
     formats
 }
 
-fn extract_ig_thumbnail(node: &Value) -> Option<String> {
+fn extract_ig_best_photo(
+    node: &Value,
+    fallback_w: Option<u32>,
+    fallback_h: Option<u32>,
+) -> Option<(String, Option<u32>, Option<u32>)> {
+    if let Some(cands) = node
+        .get("image_versions2")
+        .and_then(|iv| iv.get("candidates"))
+        .and_then(Value::as_array)
+    {
+        struct BestPhotoCandidate {
+            area: u64,
+            is_std_fmt: bool,
+            url: String,
+            width: Option<u32>,
+            height: Option<u32>,
+        }
+        let mut best: Option<BestPhotoCandidate> = None;
+        for c in cands {
+            let Some(url) = c.get("url").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if !url.starts_with("http") {
+                continue;
+            }
+            let low = url.to_ascii_lowercase();
+            let is_std_fmt = !low.contains(".heic") && !low.contains(".avif");
+            let w = c
+                .get("width")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let h = c
+                .get("height")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let area = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
+            let better = match best.as_ref() {
+                None => true,
+                Some(b) => {
+                    (is_std_fmt && !b.is_std_fmt) || (is_std_fmt == b.is_std_fmt && area > b.area)
+                }
+            };
+            if better {
+                best = Some(BestPhotoCandidate {
+                    area,
+                    is_std_fmt,
+                    url: url.to_string(),
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        if let Some(b) = best {
+            return Some((b.url, b.width.or(fallback_w), b.height.or(fallback_h)));
+        }
+    }
+
     node.get("display_uri")
+        .or_else(|| node.get("display_url"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|u| u.starts_with("http"))
-        .map(ToString::to_string)
-        .or_else(|| {
-            node.get("image_versions2")
-                .and_then(|iv| iv.get("candidates"))
-                .and_then(Value::as_array)
-                .and_then(|cands| {
-                    cands
-                        .iter()
-                        .filter_map(|c| {
-                            let url = c.get("url").and_then(Value::as_str)?.trim();
-                            if !url.starts_with("http") {
-                                return None;
-                            }
-                            let area = c.get("width").and_then(Value::as_u64).unwrap_or(0)
-                                * c.get("height").and_then(Value::as_u64).unwrap_or(0);
-                            Some((area, url.to_string()))
-                        })
-                        .max_by_key(|(area, _)| *area)
-                        .map(|(_, url)| url)
-                })
-        })
+        .map(|u| (u.to_string(), fallback_w, fallback_h))
+}
+
+fn extract_ig_thumbnail(node: &Value) -> Option<String> {
+    extract_ig_best_photo(node, None, None).map(|(url, _, _)| url)
 }
 
 /// Mem-parsing respons JSON `data.xig_polaris_media` dari GraphQL publik Instagram menjadi
-/// `RawYtDlpMetadata` (mendukung video tunggal, Reels, serta Carousel multi-video).
+/// `RawYtDlpMetadata` (mendukung video tunggal, Reels, foto tunggal HD, carousel multi-foto,
+/// carousel multi-video, serta carousel campuran foto + video).
 pub fn parse_instagram_polaris_json(
     json: &str,
     shortcode: &str,
@@ -1835,11 +2216,17 @@ pub fn parse_instagram_polaris_json(
         .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let title = caption.or_else(|| {
+    let video_title = caption.clone().or_else(|| {
         username
             .as_deref()
             .map(|u| format!("Video oleh @{u}"))
             .or_else(|| Some(format!("Postingan Instagram {code}")))
+    });
+    let photo_title = caption.or_else(|| {
+        username
+            .as_deref()
+            .map(|u| format!("Foto oleh @{u}"))
+            .or_else(|| Some(format!("Foto Instagram {code}")))
     });
 
     let parent_thumb = extract_ig_thumbnail(media);
@@ -1858,9 +2245,12 @@ pub fn parse_instagram_polaris_json(
         .and_then(Value::as_f64)
         .filter(|d| d.is_finite() && *d > 0.0);
 
-    // 1. Cek postingan Carousel multi-media (`carousel_media`)
+    // 1. Cek postingan Carousel multi-media (`carousel_media`: foto, video, atau campuran)
     if let Some(carousel) = media.get("carousel_media").and_then(Value::as_array) {
-        let mut entries = Vec::new();
+        let mut video_entries: Vec<Option<RawYtDlpMetadata>> = Vec::new();
+        let mut mixed_entries: Vec<Option<RawYtDlpMetadata>> = Vec::new();
+        let mut photo_slides: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+
         for (idx, item) in carousel.iter().enumerate() {
             let iw = item
                 .get("original_width")
@@ -1872,10 +2262,6 @@ pub fn parse_instagram_polaris_json(
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
                 .map(|v| v as u32);
-            let item_formats = extract_ig_video_formats(item, iw, ih, &headers);
-            if item_formats.is_empty() {
-                continue;
-            }
             let item_id = item
                 .get("pk")
                 .and_then(|v| {
@@ -1885,33 +2271,106 @@ pub fn parse_instagram_polaris_json(
                 })
                 .unwrap_or_else(|| format!("{code}-{}", idx + 1));
 
-            entries.push(Some(RawYtDlpMetadata {
-                id: item_id,
-                title: title.clone(),
+            let item_videos = extract_ig_video_formats(item, iw, ih, &headers);
+            if !item_videos.is_empty() {
+                let entry = RawYtDlpMetadata {
+                    id: item_id,
+                    title: video_title.clone(),
+                    webpage_url: Some(normalized_url.to_string()),
+                    original_url: Some(normalized_url.to_string()),
+                    uploader: username.clone().or_else(|| full_name.clone()),
+                    uploader_id: username.clone(),
+                    duration: item
+                        .get("video_duration")
+                        .and_then(Value::as_f64)
+                        .filter(|d| d.is_finite() && *d > 0.0),
+                    thumbnail: extract_ig_thumbnail(item).or_else(|| parent_thumb.clone()),
+                    ext: Some("mp4".to_string()),
+                    width: iw,
+                    height: ih,
+                    playlist_index: Some(idx + 1),
+                    extractor: Some("Instagram".to_string()),
+                    extractor_key: Some("Instagram".to_string()),
+                    formats: item_videos,
+                    ..Default::default()
+                };
+                video_entries.push(Some(entry.clone()));
+                mixed_entries.push(Some(entry));
+            } else if let Some((img_url, pw, ph)) = extract_ig_best_photo(item, iw, ih) {
+                photo_slides.push((img_url.clone(), pw, ph));
+                let photo_fmt = make_photo_format(
+                    format!("ig-photo-{}", idx + 1),
+                    img_url.clone(),
+                    idx,
+                    carousel.len(),
+                    pw,
+                    ph,
+                    headers.clone(),
+                );
+                mixed_entries.push(Some(RawYtDlpMetadata {
+                    id: item_id,
+                    title: photo_title.clone(),
+                    webpage_url: Some(normalized_url.to_string()),
+                    original_url: Some(normalized_url.to_string()),
+                    uploader: username.clone().or_else(|| full_name.clone()),
+                    uploader_id: username.clone(),
+                    duration: None,
+                    thumbnail: Some(img_url),
+                    ext: Some("jpg".to_string()),
+                    width: pw,
+                    height: ph,
+                    playlist_index: Some(idx + 1),
+                    extractor: Some("Instagram".to_string()),
+                    extractor_key: Some("Instagram".to_string()),
+                    formats: vec![photo_fmt],
+                    ..Default::default()
+                }));
+            }
+        }
+
+        // Carousel foto murni -> buka langsung UI galeri foto HD (ceklis, zoom, Unduh Semua Foto)
+        if !photo_slides.is_empty() && video_entries.is_empty() {
+            let total = photo_slides.len();
+            let first_thumb = Some(photo_slides[0].0.clone());
+            let formats: Vec<RawYtDlpFormat> = photo_slides
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (url, pw, ph))| {
+                    make_photo_format(
+                        format!("ig-photo-{}", idx + 1),
+                        url,
+                        idx,
+                        total,
+                        pw,
+                        ph,
+                        headers.clone(),
+                    )
+                })
+                .collect();
+            return Some(RawYtDlpMetadata {
+                id: code,
+                title: photo_title,
                 webpage_url: Some(normalized_url.to_string()),
                 original_url: Some(normalized_url.to_string()),
                 uploader: username.clone().or_else(|| full_name.clone()),
-                uploader_id: username.clone(),
-                duration: item
-                    .get("video_duration")
-                    .and_then(Value::as_f64)
-                    .filter(|d| d.is_finite() && *d > 0.0),
-                thumbnail: extract_ig_thumbnail(item).or_else(|| parent_thumb.clone()),
-                ext: Some("mp4".to_string()),
-                width: iw,
-                height: ih,
-                playlist_index: Some(idx + 1),
+                uploader_id: username,
+                creator: full_name,
+                duration: None,
+                thumbnail: first_thumb.or(parent_thumb),
+                ext: Some("jpg".to_string()),
                 extractor: Some("Instagram".to_string()),
                 extractor_key: Some("Instagram".to_string()),
-                formats: item_formats,
+                is_live: Some(false),
+                formats,
                 ..Default::default()
-            }));
+            });
         }
 
-        if entries.len() > 1 {
+        // Carousel multi-video atau campuran video + foto
+        if mixed_entries.len() > 1 {
             return Some(RawYtDlpMetadata {
                 id: code,
-                title,
+                title: video_title,
                 webpage_url: Some(normalized_url.to_string()),
                 original_url: Some(normalized_url.to_string()),
                 uploader: username.clone().or_else(|| full_name.clone()),
@@ -1920,37 +2379,66 @@ pub fn parse_instagram_polaris_json(
                 extractor: Some("Instagram".to_string()),
                 extractor_key: Some("Instagram".to_string()),
                 entry_type: Some("playlist".to_string()),
-                entries,
+                entries: mixed_entries,
                 ..Default::default()
             });
-        } else if entries.len() == 1 {
-            return entries.into_iter().next().flatten();
+        } else if video_entries.len() == 1 {
+            return video_entries.into_iter().next().flatten();
         }
     }
 
     // 2. Postingan video / Reels tunggal
     let formats = extract_ig_video_formats(media, default_w, default_h, &headers);
-    if formats.is_empty() {
-        return None;
+    if !formats.is_empty() {
+        return Some(RawYtDlpMetadata {
+            id: code,
+            title: video_title,
+            webpage_url: Some(normalized_url.to_string()),
+            original_url: Some(normalized_url.to_string()),
+            uploader: username.clone().or_else(|| full_name.clone()),
+            uploader_id: username,
+            creator: full_name,
+            duration,
+            thumbnail: parent_thumb,
+            ext: Some("mp4".to_string()),
+            width: default_w,
+            height: default_h,
+            extractor: Some("Instagram".to_string()),
+            extractor_key: Some("Instagram".to_string()),
+            is_live: Some(false),
+            formats,
+            ..Default::default()
+        });
     }
 
+    // 3. Postingan foto tunggal HD (`/p/...` tanpa video)
+    let (photo_url, pw, ph) = extract_ig_best_photo(media, default_w, default_h)?;
+    let photo_fmt = make_photo_format(
+        "ig-photo-1".to_string(),
+        photo_url.clone(),
+        0,
+        1,
+        pw,
+        ph,
+        headers,
+    );
     Some(RawYtDlpMetadata {
         id: code,
-        title,
+        title: photo_title,
         webpage_url: Some(normalized_url.to_string()),
         original_url: Some(normalized_url.to_string()),
         uploader: username.clone().or_else(|| full_name.clone()),
         uploader_id: username,
         creator: full_name,
-        duration,
-        thumbnail: parent_thumb,
-        ext: Some("mp4".to_string()),
-        width: default_w,
-        height: default_h,
+        duration: None,
+        thumbnail: Some(photo_url),
+        ext: Some("jpg".to_string()),
+        width: pw,
+        height: ph,
         extractor: Some("Instagram".to_string()),
         extractor_key: Some("Instagram".to_string()),
         is_live: Some(false),
-        formats,
+        formats: vec![photo_fmt],
         ..Default::default()
     })
 }
@@ -2048,24 +2536,304 @@ fn fetch_x_fast_blocking(
     use_global_cache: bool,
 ) -> Option<RawYtDlpMetadata> {
     let tweet_id = parsed.content_id.as_deref()?;
-    let sess = get_or_fetch_x_guest_token(agent, use_global_cache, false)?;
-    if let Some(meta) =
-        call_x_tweet_graphql(agent, &sess.guest_token, tweet_id, &parsed.normalized_url)
-    {
-        return Some(meta);
-    }
-
-    if use_global_cache {
-        if let Some(refreshed) = get_or_fetch_x_guest_token(agent, true, true) {
-            return call_x_tweet_graphql(
-                agent,
-                &refreshed.guest_token,
-                tweet_id,
-                &parsed.normalized_url,
-            );
+    if let Some(sess) = get_or_fetch_x_guest_token(agent, use_global_cache, false) {
+        if let Some(meta) =
+            call_x_tweet_graphql(agent, &sess.guest_token, tweet_id, &parsed.normalized_url)
+        {
+            return Some(meta);
+        }
+        if use_global_cache {
+            if let Some(refreshed) = get_or_fetch_x_guest_token(agent, true, true) {
+                if let Some(meta) = call_x_tweet_graphql(
+                    agent,
+                    &refreshed.guest_token,
+                    tweet_id,
+                    &parsed.normalized_url,
+                ) {
+                    return Some(meta);
+                }
+            }
         }
     }
-    None
+
+    // Lapis 2: FxTwitter Public JSON API (cepat ~150 ms, tanpa guest token, foto 4K & video HD)
+    fetch_x_fxtwitter_tier2(agent, tweet_id, &parsed.normalized_url)
+}
+
+/// Meningkatkan URL gambar `pbs.twimg.com/media/...` ke resolusi asli penuh (`name=orig`).
+pub fn upgrade_x_photo_url_orig(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if !trimmed.contains("pbs.twimg.com/media/") {
+        return trimmed.to_string();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "name")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+            qp.append_pair("name", "orig");
+        }
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn fetch_x_fxtwitter_tier2(
+    agent: &ureq::Agent,
+    tweet_id: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let api_url = format!("https://api.fxtwitter.com/i/status/{tweet_id}");
+    let resp = agent
+        .get(&api_url)
+        .header("User-Agent", "Simpan/2.6")
+        .header("Accept", "application/json")
+        .call()
+        .ok()?;
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let body = read_body_limited(resp, 2 * 1024 * 1024)?;
+    parse_fxtwitter_api_json(&body, tweet_id, normalized_url)
+}
+
+/// Mem-parsing respons JSON publik FxTwitter (`https://api.fxtwitter.com/i/status/{id}`) menjadi
+/// `RawYtDlpMetadata` berisi video MP4 HD/SD maupun 1-4 foto asli `name=orig`.
+pub fn parse_fxtwitter_api_json(
+    raw_json: &str,
+    tweet_id: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    if root.get("code").and_then(Value::as_i64) != Some(200) {
+        return None;
+    }
+    let tweet = root.get("tweet")?;
+    let media = tweet.get("media")?;
+
+    let screen_name = tweet
+        .get("author")
+        .and_then(|a| a.get("screen_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let display_name = tweet
+        .get("author")
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let text = tweet
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+
+    let mut video_formats: Vec<RawYtDlpFormat> = Vec::new();
+    let mut best_thumb: Option<String> = None;
+    let mut best_duration: Option<f64> = None;
+
+    if let Some(videos) = media.get("videos").and_then(Value::as_array) {
+        for (v_i, vid) in videos.iter().enumerate() {
+            let is_gif = vid
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("gif"));
+            if best_thumb.is_none() {
+                best_thumb = vid
+                    .get("thumbnail_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http"))
+                    .map(ToString::to_string);
+            }
+            if best_duration.is_none() {
+                best_duration = vid
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .filter(|d| d.is_finite() && *d > 0.0);
+            }
+            let vw = vid
+                .get("width")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let vh = vid
+                .get("height")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+
+            if let Some(variants) = vid.get("variants").and_then(Value::as_array) {
+                for (var_i, var) in variants.iter().enumerate() {
+                    let ctype = var
+                        .get("content_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !ctype.eq_ignore_ascii_case("video/mp4") {
+                        continue;
+                    }
+                    let Some(url) = var
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                    else {
+                        continue;
+                    };
+                    let (w, h) = extract_dimensions_from_url(url)
+                        .map(|(ww, hh)| (Some(ww), Some(hh)))
+                        .unwrap_or((vw, vh));
+                    let br = var
+                        .get("bitrate")
+                        .and_then(Value::as_f64)
+                        .filter(|b| b.is_finite() && *b > 0.0)
+                        .map(|b| b / 1000.0);
+                    video_formats.push(RawYtDlpFormat {
+                        format_id: format!("fx-{v_i}-{var_i}"),
+                        ext: Some("mp4".to_string()),
+                        protocol: Some("https".to_string()),
+                        resolution: match (w, h) {
+                            (Some(ww), Some(hh)) if ww > 0 && hh > 0 => Some(format!("{ww}x{hh}")),
+                            _ => None,
+                        },
+                        width: w,
+                        height: h,
+                        vcodec: Some("avc1".to_string()),
+                        acodec: Some(if is_gif {
+                            "none".to_string()
+                        } else {
+                            "mp4a".to_string()
+                        }),
+                        tbr: br,
+                        vbr: br,
+                        url: Some(url.to_string()),
+                        http_headers: headers.clone(),
+                        ..Default::default()
+                    });
+                }
+            } else if let Some(url) = vid
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            {
+                video_formats.push(RawYtDlpFormat {
+                    format_id: format!("fx-{v_i}"),
+                    ext: Some("mp4".to_string()),
+                    protocol: Some("https".to_string()),
+                    resolution: match (vw, vh) {
+                        (Some(ww), Some(hh)) if ww > 0 && hh > 0 => Some(format!("{ww}x{hh}")),
+                        _ => None,
+                    },
+                    width: vw,
+                    height: vh,
+                    vcodec: Some("avc1".to_string()),
+                    acodec: Some(if is_gif {
+                        "none".to_string()
+                    } else {
+                        "mp4a".to_string()
+                    }),
+                    url: Some(url.to_string()),
+                    http_headers: headers.clone(),
+                    ..Default::default()
+                });
+            }
+            if !video_formats.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let mut photo_entries: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    if let Some(photos) = media.get("photos").and_then(Value::as_array) {
+        for p in photos {
+            let Some(raw_u) = p
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            else {
+                continue;
+            };
+            let w = p
+                .get("width")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let h = p
+                .get("height")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            photo_entries.push((upgrade_x_photo_url_orig(raw_u), w, h));
+        }
+    }
+
+    if video_formats.is_empty() && photo_entries.is_empty() {
+        return None;
+    }
+
+    let mut formats = video_formats;
+    let total_photos = photo_entries.len();
+    for (idx, (url, pw, ph)) in photo_entries.iter().enumerate() {
+        if best_thumb.is_none() {
+            best_thumb = Some(url.clone());
+        }
+        formats.push(make_photo_format(
+            format!("x-photo-{}", idx + 1),
+            url.clone(),
+            idx,
+            total_photos,
+            *pw,
+            *ph,
+            headers.clone(),
+        ));
+    }
+
+    let is_photo_only = formats.iter().all(|f| f.vcodec.as_deref() == Some("image"));
+    let id = tweet
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(tweet_id)
+        .to_string();
+
+    Some(RawYtDlpMetadata {
+        id,
+        title: text.or_else(|| {
+            let prefix = if is_photo_only { "Foto X" } else { "Video X" };
+            screen_name
+                .as_deref()
+                .map(|u| format!("{prefix} @{u}"))
+                .or_else(|| Some(format!("{prefix} Publik")))
+        }),
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        uploader: display_name.clone().or_else(|| screen_name.clone()),
+        uploader_id: screen_name,
+        creator: display_name,
+        duration: if is_photo_only { None } else { best_duration },
+        thumbnail: best_thumb,
+        ext: Some(if is_photo_only { "jpg" } else { "mp4" }.to_string()),
+        extractor: Some("twitter".to_string()),
+        extractor_key: Some("Twitter".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    })
 }
 
 /// Mengekstrak dimensi `(width, height)` dari segmen URL `video.twimg.com/.../1920x1080/...`.
@@ -2148,13 +2916,46 @@ pub fn parse_x_tweet_graphql_json(
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
 
-    let mut formats = Vec::new();
+    let mut video_formats = Vec::new();
+    let mut photo_entries: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
     let mut best_thumb: Option<String> = None;
     let mut best_duration: Option<f64> = None;
 
     for (m_idx, media_item) in media_arr.iter().enumerate() {
         let media_type = media_item.get("type").and_then(Value::as_str).unwrap_or("");
+        let orig_w = media_item
+            .get("original_info")
+            .and_then(|o| o.get("width"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let orig_h = media_item
+            .get("original_info")
+            .and_then(|o| o.get("height"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+
+        if media_type == "photo" {
+            if let Some(raw_u) = media_item
+                .get("media_url_https")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            {
+                let orig_url = upgrade_x_photo_url_orig(raw_u);
+                if best_thumb.is_none() {
+                    best_thumb = Some(orig_url.clone());
+                }
+                photo_entries.push((orig_url, orig_w, orig_h));
+            }
+            continue;
+        }
+
         if media_type != "video" && media_type != "animated_gif" {
+            continue;
+        }
+        if !video_formats.is_empty() {
             continue;
         }
         let is_gif = media_type == "animated_gif";
@@ -2177,17 +2978,6 @@ pub fn parse_x_tweet_graphql_json(
                 .filter(|ms| ms.is_finite() && *ms > 0.0)
                 .map(|ms| ms / 1000.0);
         }
-
-        let orig_w = media_item
-            .get("original_info")
-            .and_then(|o| o.get("width"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let orig_h = media_item
-            .get("original_info")
-            .and_then(|o| o.get("height"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
 
         if let Some(variants) = video_info.get("variants").and_then(Value::as_array) {
             for (v_idx, var) in variants.iter().enumerate() {
@@ -2217,7 +3007,7 @@ pub fn parse_x_tweet_graphql_json(
                     .filter(|b| b.is_finite() && *b > 0.0)
                     .map(|b| b / 1000.0);
 
-                formats.push(RawYtDlpFormat {
+                video_formats.push(RawYtDlpFormat {
                     format_id: format!("http-{m_idx}-{v_idx}"),
                     ext: Some("mp4".to_string()),
                     protocol: Some("https".to_string()),
@@ -2241,15 +3031,27 @@ pub fn parse_x_tweet_graphql_json(
                 });
             }
         }
-        // Fokus pada video utama pertama agar format tidak tercampur lintas media
-        if !formats.is_empty() {
-            break;
-        }
+    }
+
+    let mut formats = video_formats;
+    let total_photos = photo_entries.len();
+    for (idx, (url, pw, ph)) in photo_entries.into_iter().enumerate() {
+        formats.push(make_photo_format(
+            format!("x-photo-{}", idx + 1),
+            url,
+            idx,
+            total_photos,
+            pw,
+            ph,
+            headers.clone(),
+        ));
     }
 
     if formats.is_empty() {
         return None;
     }
+
+    let is_photo_only = formats.iter().all(|f| f.vcodec.as_deref() == Some("image"));
 
     let id = legacy
         .get("id_str")
@@ -2260,19 +3062,20 @@ pub fn parse_x_tweet_graphql_json(
     Some(RawYtDlpMetadata {
         id,
         title: full_text.or_else(|| {
+            let prefix = if is_photo_only { "Foto X" } else { "Video X" };
             screen_name
                 .as_deref()
-                .map(|u| format!("Video X @{u}"))
-                .or_else(|| Some("Video Publik X".to_string()))
+                .map(|u| format!("{prefix} @{u}"))
+                .or_else(|| Some(format!("{prefix} Publik")))
         }),
         webpage_url: Some(normalized_url.to_string()),
         original_url: Some(normalized_url.to_string()),
         uploader: display_name.clone().or_else(|| screen_name.clone()),
         uploader_id: screen_name,
         creator: display_name,
-        duration: best_duration,
+        duration: if is_photo_only { None } else { best_duration },
         thumbnail: best_thumb,
-        ext: Some("mp4".to_string()),
+        ext: Some(if is_photo_only { "jpg" } else { "mp4" }.to_string()),
         extractor: Some("twitter".to_string()),
         extractor_key: Some("Twitter".to_string()),
         is_live: Some(false),
@@ -2289,29 +3092,120 @@ fn fetch_facebook_fast_blocking(
     agent: &ureq::Agent,
     parsed: &ParsedPlatformUrl,
 ) -> Option<RawYtDlpMetadata> {
-    let resp = agent
-        .get(&parsed.normalized_url)
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("Sec-Fetch-Mode", "navigate")
-        .call()
-        .ok()?;
-
-    if resp.status().as_u16() != 200 {
-        return None;
-    }
-
-    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
     let fallback_id = parsed.content_id.as_deref().unwrap_or("facebook");
-    parse_facebook_html(&html, fallback_id, &parsed.normalized_url)
+    for ua in [BROWSER_USER_AGENT, MOBILE_BROWSER_USER_AGENT] {
+        let Ok(resp) = agent
+            .get(&parsed.normalized_url)
+            .header("User-Agent", ua)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Sec-Fetch-Mode", "navigate")
+            .call()
+        else {
+            continue;
+        };
+        if resp.status().as_u16() != 200 {
+            continue;
+        }
+        let Some(html) = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES) else {
+            continue;
+        };
+        if let Some(meta) = parse_facebook_html(&html, fallback_id, &parsed.normalized_url) {
+            return Some(meta);
+        }
+    }
+    None
 }
 
-/// Mem-parsing HTML halaman video/reel publik Facebook menjadi `RawYtDlpMetadata`
-/// berisi stream HD & SD MP4 langsung dari CDN publik Meta (`fbcdn.net` / `fbsbx.com`).
+fn looks_like_fb_avatar_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    [
+        "s40x40",
+        "s50x50",
+        "s60x60",
+        "s80x80",
+        "s100x100",
+        "s160x160",
+        "p40x40",
+        "p50x50",
+        "p60x60",
+        "p100x100",
+        "p160x160",
+        "c0.0.40.40",
+        "c0.0.50.50",
+    ]
+    .iter()
+    .any(|tok| low.contains(tok))
+}
+
+fn extract_facebook_photo_candidates(html: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
+    let mut results: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+
+    fn push_fb_photo(
+        results: &mut Vec<(String, Option<u32>, Option<u32>)>,
+        seen_keys: &mut Vec<String>,
+        raw_url: String,
+        w: Option<u32>,
+        h: Option<u32>,
+    ) {
+        if results.len() >= 30 {
+            return;
+        }
+        let url = decode_basic_html_entities(&unescape_json_string_url(raw_url.trim()));
+        if !is_allowed_meta_cdn_image_url(&url) || looks_like_fb_avatar_url(&url) {
+            return;
+        }
+        if let (Some(ww), Some(hh)) = (w, h) {
+            if ww <= 320 && hh <= 320 {
+                return;
+            }
+        }
+        let key = canonical_media_path_key(&url);
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            results.push((url, w, h));
+        }
+    }
+
+    // Prioritaskan objek foto utama (`photo_image`, `viewer_image`) agar tidak mengambil avatar komentar
+    for field in ["\"photo_image\":{", "\"viewer_image\":{"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = html[cursor..].find(field) {
+            let start = cursor + rel + field.len() - 1;
+            let end_lim = (start + 1500).min(html.len());
+            let mut safe_end = end_lim;
+            while safe_end > start && !html.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            if let Some(close) = html[start..safe_end].find('}') {
+                let obj = &html[start..=start + close];
+                if let Some(uri) = extract_json_string_field(obj, "uri") {
+                    let w = extract_json_u64_field(obj, "width").map(|v| v as u32);
+                    let h = extract_json_u64_field(obj, "height").map(|v| v as u32);
+                    push_fb_photo(&mut results, &mut seen_keys, uri, w, h);
+                }
+            }
+            cursor = start + 1;
+        }
+    }
+
+    if results.is_empty() {
+        for prop in ["og:image", "twitter:image"] {
+            if let Some(img) = extract_meta_content(html, prop) {
+                push_fb_photo(&mut results, &mut seen_keys, img, None, None);
+            }
+        }
+    }
+
+    results
+}
+
+/// Mem-parsing HTML halaman publik Facebook menjadi `RawYtDlpMetadata` berisi stream video
+/// HD/SD MP4 maupun foto tunggal / album publik dari CDN Meta (`fbcdn.net`).
 pub fn parse_facebook_html(
     html: &str,
     fallback_id: &str,
@@ -2325,51 +3219,8 @@ pub fn parse_facebook_html(
         .or_else(|| extract_json_string_field(html, "playable_url"))
         .filter(|u| is_allowed_meta_cdn_video_url(u));
 
-    if hd_url.is_none() && sd_url.is_none() {
-        return None;
-    }
-
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
-
-    let mut formats = Vec::new();
-    if let Some(hd) = hd_url {
-        formats.push(RawYtDlpFormat {
-            format_id: "hd".to_string(),
-            ext: Some("mp4".to_string()),
-            protocol: Some("https".to_string()),
-            format_note: Some("HD".to_string()),
-            resolution: Some("1280x720".to_string()),
-            width: Some(1280),
-            height: Some(720),
-            vcodec: Some("avc1".to_string()),
-            acodec: Some("mp4a".to_string()),
-            url: Some(hd),
-            http_headers: headers.clone(),
-            ..Default::default()
-        });
-    }
-    if let Some(sd) = sd_url {
-        let duplicate = formats
-            .iter()
-            .any(|f| f.url.as_deref() == Some(sd.as_str()));
-        if !duplicate {
-            formats.push(RawYtDlpFormat {
-                format_id: "sd".to_string(),
-                ext: Some("mp4".to_string()),
-                protocol: Some("https".to_string()),
-                format_note: Some("SD".to_string()),
-                resolution: Some("640x360".to_string()),
-                width: Some(640),
-                height: Some(360),
-                vcodec: Some("avc1".to_string()),
-                acodec: Some("mp4a".to_string()),
-                url: Some(sd),
-                http_headers: headers,
-                ..Default::default()
-            });
-        }
-    }
 
     let raw_title = extract_meta_content(html, "og:title")
         .or_else(|| extract_meta_content(html, "twitter:title"))
@@ -2381,22 +3232,102 @@ pub fn parse_facebook_html(
         })
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("facebook"));
 
-    let thumbnail = extract_meta_content(html, "og:image")
-        .or_else(|| extract_json_string_field(html, "preferred_thumbnail"))
-        .filter(|u| u.starts_with("http"));
+    if hd_url.is_some() || sd_url.is_some() {
+        let mut formats = Vec::new();
+        if let Some(hd) = hd_url {
+            formats.push(RawYtDlpFormat {
+                format_id: "hd".to_string(),
+                ext: Some("mp4".to_string()),
+                protocol: Some("https".to_string()),
+                format_note: Some("HD".to_string()),
+                resolution: Some("1280x720".to_string()),
+                width: Some(1280),
+                height: Some(720),
+                vcodec: Some("avc1".to_string()),
+                acodec: Some("mp4a".to_string()),
+                url: Some(hd),
+                http_headers: headers.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(sd) = sd_url {
+            let duplicate = formats
+                .iter()
+                .any(|f| f.url.as_deref() == Some(sd.as_str()));
+            if !duplicate {
+                formats.push(RawYtDlpFormat {
+                    format_id: "sd".to_string(),
+                    ext: Some("mp4".to_string()),
+                    protocol: Some("https".to_string()),
+                    format_note: Some("SD".to_string()),
+                    resolution: Some("640x360".to_string()),
+                    width: Some(640),
+                    height: Some(360),
+                    vcodec: Some("avc1".to_string()),
+                    acodec: Some("mp4a".to_string()),
+                    url: Some(sd),
+                    http_headers: headers,
+                    ..Default::default()
+                });
+            }
+        }
 
-    let duration = extract_json_u64_field(html, "playable_duration_in_ms")
-        .filter(|&ms| ms > 0)
-        .map(|ms| (ms as f64) / 1000.0);
+        let thumbnail = extract_meta_content(html, "og:image")
+            .or_else(|| extract_json_string_field(html, "preferred_thumbnail"))
+            .filter(|u| u.starts_with("http"));
+
+        let duration = extract_json_u64_field(html, "playable_duration_in_ms")
+            .filter(|&ms| ms > 0)
+            .map(|ms| (ms as f64) / 1000.0);
+
+        return Some(RawYtDlpMetadata {
+            id: fallback_id.to_string(),
+            title: raw_title.or_else(|| Some("Video Publik Facebook".to_string())),
+            webpage_url: Some(normalized_url.to_string()),
+            original_url: Some(normalized_url.to_string()),
+            duration,
+            thumbnail,
+            ext: Some("mp4".to_string()),
+            extractor: Some("facebook".to_string()),
+            extractor_key: Some("Facebook".to_string()),
+            is_live: Some(false),
+            formats,
+            ..Default::default()
+        });
+    }
+
+    // Jika tidak ada video, ekstrak foto tunggal / album publik Facebook
+    let photos = extract_facebook_photo_candidates(html);
+    if photos.is_empty() {
+        return None;
+    }
+
+    let total = photos.len();
+    let thumbnail = Some(photos[0].0.clone());
+    let formats: Vec<RawYtDlpFormat> = photos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (url, w, h))| {
+            make_photo_format(
+                format!("fb-photo-{}", idx + 1),
+                url,
+                idx,
+                total,
+                w,
+                h,
+                headers.clone(),
+            )
+        })
+        .collect();
 
     Some(RawYtDlpMetadata {
         id: fallback_id.to_string(),
-        title: raw_title.or_else(|| Some("Video Publik Facebook".to_string())),
+        title: raw_title.or_else(|| Some("Foto Publik Facebook".to_string())),
         webpage_url: Some(normalized_url.to_string()),
         original_url: Some(normalized_url.to_string()),
-        duration,
+        duration: None,
         thumbnail,
-        ext: Some("mp4".to_string()),
+        ext: Some("jpg".to_string()),
         extractor: Some("facebook".to_string()),
         extractor_key: Some("Facebook".to_string()),
         is_live: Some(false),
@@ -2436,20 +3367,114 @@ fn fetch_pinterest_fast_blocking(
         percent_encode_component(&data_json)
     );
 
-    let resp = agent
+    if let Ok(resp) = agent
         .get(&api_url)
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("X-Pinterest-Pws-Handler", "www/[username].js")
         .header("Accept", "application/json, text/javascript, */*; q=0.01")
         .call()
-        .ok()?;
+    {
+        if resp.status().as_u16() == 200 {
+            if let Some(body) = read_body_limited(resp, 2 * 1024 * 1024) {
+                if let Some(meta) = parse_pinterest_pin_json(&body, &pin_id, &effective_url) {
+                    return Some(meta);
+                }
+            }
+        }
+    }
 
+    // Lapis 2: HTML halaman pin publik Pinterest (`v1.pinimg.com` MP4 atau `i.pinimg.com` foto)
+    fetch_pinterest_html_fallback(agent, &pin_id, &effective_url)
+}
+
+fn fetch_pinterest_html_fallback(
+    agent: &ureq::Agent,
+    pin_id: &str,
+    effective_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let resp = agent
+        .get(effective_url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .call()
+        .ok()?;
     if resp.status().as_u16() != 200 {
         return None;
     }
+    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
+    parse_pinterest_html(&html, pin_id, effective_url)
+}
 
-    let body = read_body_limited(resp, 2 * 1024 * 1024)?;
-    parse_pinterest_pin_json(&body, &pin_id, &effective_url)
+/// Mem-parsing HTML halaman publik Pin Pinterest sebagai lapisan cadangan untuk Pin foto/video.
+pub fn parse_pinterest_html(
+    html: &str,
+    pin_id: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
+
+    let title = extract_meta_content(html, "og:title")
+        .or_else(|| extract_meta_content(html, "twitter:title"))
+        .map(|t| t.trim_end_matches(" | Pinterest").trim().to_string())
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("pinterest"));
+
+    let og_img = extract_meta_content(html, "og:image")
+        .or_else(|| extract_meta_content(html, "twitter:image:src"))
+        .filter(|u| u.starts_with("https://") && u.contains("pinimg.com"));
+
+    let img_url = og_img?;
+    let photo_fmt = make_photo_format(
+        "pin-photo-1".to_string(),
+        img_url.clone(),
+        0,
+        1,
+        None,
+        None,
+        headers,
+    );
+
+    Some(RawYtDlpMetadata {
+        id: pin_id.to_string(),
+        title: title.or_else(|| Some(format!("Pin Foto Pinterest {pin_id}"))),
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        duration: None,
+        thumbnail: Some(img_url),
+        ext: Some("jpg".to_string()),
+        extractor: Some("Pinterest".to_string()),
+        extractor_key: Some("Pinterest".to_string()),
+        is_live: Some(false),
+        formats: vec![photo_fmt],
+        ..Default::default()
+    })
+}
+
+fn extract_pinterest_image_obj(images: &Value) -> Option<(String, Option<u32>, Option<u32>)> {
+    let chosen = images
+        .get("orig")
+        .or_else(|| images.get("originals"))
+        .or_else(|| images.get("736x"))
+        .or_else(|| images.get("564x"))?;
+    let url = chosen
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+    let w = chosen
+        .get("width")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v as u32);
+    let h = chosen
+        .get("height")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .map(|v| v as u32);
+    Some((url.to_string(), w, h))
 }
 
 fn collect_pinterest_video_list(
@@ -2587,6 +3612,71 @@ pub fn parse_pinterest_pin_json(
         }
     }
 
+    // Jika bukan Pin video, ekstrak Pin foto tunggal HD atau Idea Pin carousel multi-foto
+    let mut is_photo_pin = false;
+    if formats.is_empty() {
+        let mut pin_photos: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+        let mut seen_urls: Vec<String> = Vec::new();
+
+        if let Some(pages) = data
+            .get("story_pin_data")
+            .and_then(|s| s.get("pages"))
+            .and_then(Value::as_array)
+        {
+            for page in pages {
+                if let Some(img) = page
+                    .get("image")
+                    .and_then(|i| i.get("images"))
+                    .and_then(extract_pinterest_image_obj)
+                {
+                    if !seen_urls.contains(&img.0) {
+                        seen_urls.push(img.0.clone());
+                        pin_photos.push(img);
+                    }
+                    continue;
+                }
+                if let Some(blocks) = page.get("blocks").and_then(Value::as_array) {
+                    for block in blocks {
+                        if let Some(img) = block
+                            .get("image")
+                            .and_then(|i| i.get("images"))
+                            .and_then(extract_pinterest_image_obj)
+                        {
+                            if !seen_urls.contains(&img.0) {
+                                seen_urls.push(img.0.clone());
+                                pin_photos.push(img);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if pin_photos.is_empty() {
+            if let Some(img) = data.get("images").and_then(extract_pinterest_image_obj) {
+                pin_photos.push(img);
+            }
+        }
+
+        if !pin_photos.is_empty() {
+            is_photo_pin = true;
+            let total = pin_photos.len();
+            best_thumb = Some(pin_photos[0].0.clone());
+            best_duration = None;
+            for (idx, (url, pw, ph)) in pin_photos.into_iter().enumerate() {
+                formats.push(make_photo_format(
+                    format!("pin-photo-{}", idx + 1),
+                    url,
+                    idx,
+                    total,
+                    pw,
+                    ph,
+                    headers.clone(),
+                ));
+            }
+        }
+    }
+
     if formats.is_empty() {
         return None;
     }
@@ -2599,7 +3689,13 @@ pub fn parse_pinterest_pin_json(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| Some(format!("Pin Video Pinterest {pin_id}")));
+        .or_else(|| {
+            Some(if is_photo_pin {
+                format!("Pin Foto Pinterest {pin_id}")
+            } else {
+                format!("Pin Video Pinterest {pin_id}")
+            })
+        });
 
     let uploader = data
         .get("pinner")
@@ -2630,7 +3726,7 @@ pub fn parse_pinterest_pin_json(
         uploader_id,
         duration: best_duration,
         thumbnail: best_thumb,
-        ext: Some("mp4".to_string()),
+        ext: Some(if is_photo_pin { "jpg" } else { "mp4" }.to_string()),
         extractor: Some("Pinterest".to_string()),
         extractor_key: Some("Pinterest".to_string()),
         is_live: Some(false),
@@ -2640,31 +3736,37 @@ pub fn parse_pinterest_pin_json(
 }
 
 // ============================================================================
-// 6. THREADS FAST EXTRACTOR (HTML Publik `og:video` / `video_versions`)
+// 6. THREADS FAST EXTRACTOR (HTML Publik Video, Foto Tunggal & Carousel)
 // ============================================================================
 
 fn fetch_threads_fast_blocking(
     agent: &ureq::Agent,
     parsed: &ParsedPlatformUrl,
 ) -> Option<RawYtDlpMetadata> {
-    let resp = agent
-        .get(&parsed.normalized_url)
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .call()
-        .ok()?;
-
-    if resp.status().as_u16() != 200 {
-        return None;
+    for ua in [BROWSER_USER_AGENT, MOBILE_BROWSER_USER_AGENT] {
+        let Ok(resp) = agent
+            .get(&parsed.normalized_url)
+            .header("User-Agent", ua)
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .call()
+        else {
+            continue;
+        };
+        if resp.status().as_u16() != 200 {
+            continue;
+        }
+        let Some(html) = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES) else {
+            continue;
+        };
+        if let Some((meta, _)) = parse_public_threads_html(&html, &parsed.normalized_url) {
+            return Some(meta);
+        }
     }
-
-    let html = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES)?;
-    let (meta, _) = parse_public_threads_html(&html, &parsed.normalized_url)?;
-    Some(meta)
+    None
 }
 
 #[cfg(test)]
@@ -3138,5 +4240,218 @@ mod tests {
         assert_eq!(meta.formats[1].resolution.as_deref(), Some("Foto 2/2"));
         assert_eq!(meta.formats[1].format_note.as_deref(), Some("Foto 2/2"));
         assert_eq!(meta.formats[2].ext.as_deref(), Some("m4a"));
+    }
+
+    #[test]
+    fn parses_instagram_single_photo_and_multi_photo_carousel_and_embed_fallback() {
+        let single_photo = r#"{
+            "data": {
+                "xig_polaris_media": {
+                    "code": "IgSingle001",
+                    "if_not_gated_logged_out": {
+                        "code": "IgSingle001",
+                        "user": { "username": "fotografer_id" },
+                        "caption": { "text": "Senja di Bromo" },
+                        "original_width": 1080,
+                        "original_height": 1350,
+                        "image_versions2": {
+                            "candidates": [
+                                { "width": 480, "height": 600, "url": "https://scontent.cdninstagram.com/v/sm.jpg" },
+                                { "width": 1080, "height": 1350, "url": "https://scontent.cdninstagram.com/v/hd.jpg" }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let p_url = detect_platform_url("https://www.instagram.com/p/IgSingle001/").unwrap();
+        let raw_single =
+            parse_instagram_polaris_json(single_photo, "IgSingle001", &p_url.normalized_url)
+                .expect("foto tunggal IG wajib terbaca");
+        assert_eq!(raw_single.ext.as_deref(), Some("jpg"));
+        assert_eq!(raw_single.formats.len(), 1);
+        assert_eq!(raw_single.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(
+            raw_single.formats[0].url.as_deref(),
+            Some("https://scontent.cdninstagram.com/v/hd.jpg")
+        );
+        let catalog = build_structured_quality_catalog(&normalize_media_info(&raw_single, &p_url));
+        assert_eq!(catalog.videos.len(), 1);
+        assert_eq!(catalog.videos[0].quality_tag.as_deref(), Some("Foto"));
+
+        let photo_carousel = r#"{
+            "data": {
+                "xig_polaris_media": {
+                    "code": "IgAlbum002",
+                    "if_not_gated_logged_out": {
+                        "code": "IgAlbum002",
+                        "user": { "username": "album_id" },
+                        "carousel_media": [
+                            { "pk": "1", "image_versions2": { "candidates": [{ "width": 1080, "height": 1350, "url": "https://scontent.cdninstagram.com/v/p1.jpg" }] } },
+                            { "pk": "2", "image_versions2": { "candidates": [{ "width": 1080, "height": 1350, "url": "https://scontent.cdninstagram.com/v/p2.jpg" }] } }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let raw_album = parse_instagram_polaris_json(
+            photo_carousel,
+            "IgAlbum002",
+            "https://www.instagram.com/p/IgAlbum002/",
+        )
+        .expect("carousel foto IG wajib terbaca");
+        assert_eq!(raw_album.entry_type, None);
+        assert_eq!(raw_album.formats.len(), 2);
+        assert_eq!(raw_album.formats[0].resolution.as_deref(), Some("Foto 1/2"));
+        assert_eq!(raw_album.formats[1].resolution.as_deref(), Some("Foto 2/2"));
+
+        let embed_html = r#"<html><head><meta property="og:title" content="Album Embed | Instagram"/></head><body>
+            <script>{"shortcode_media":{"edge_sidecar_to_children":{"edges":[
+                {"node":{"display_url":"https:\/\/scontent.cdninstagram.com\/v\/e1.jpg"}},
+                {"node":{"display_url":"https:\/\/scontent.cdninstagram.com\/v\/e2.jpg"}}
+            ]}}}</script></body></html>"#;
+        let raw_embed = parse_instagram_embed_html(
+            embed_html,
+            "IgAlbum002",
+            "https://www.instagram.com/p/IgAlbum002/",
+        )
+        .expect("fallback embed carousel foto IG wajib terbaca");
+        assert_eq!(raw_embed.formats.len(), 2);
+        assert_eq!(raw_embed.formats[0].vcodec.as_deref(), Some("image"));
+    }
+
+    #[test]
+    fn parses_x_multi_photo_graphql_and_fxtwitter_fallback() {
+        let gql_photos = r#"{
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "core": { "user_results": { "result": { "legacy": { "screen_name": "nasa", "name": "NASA" } } } },
+                        "legacy": {
+                            "id_str": "1888888888888888888",
+                            "full_text": "Nebula HD https://t.co/abc",
+                            "extended_entities": {
+                                "media": [
+                                    { "type": "photo", "media_url_https": "https://pbs.twimg.com/media/Abc1.jpg?name=large", "original_info": { "width": 2048, "height": 1536 } },
+                                    { "type": "photo", "media_url_https": "https://pbs.twimg.com/media/Abc2.png", "original_info": { "width": 1920, "height": 1080 } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let x_url = detect_platform_url("https://x.com/nasa/status/1888888888888888888").unwrap();
+        let raw_x =
+            parse_x_tweet_graphql_json(gql_photos, "1888888888888888888", &x_url.normalized_url)
+                .expect("foto X GraphQL wajib terbaca");
+        assert_eq!(raw_x.ext.as_deref(), Some("jpg"));
+        assert_eq!(raw_x.formats.len(), 2);
+        assert_eq!(raw_x.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(
+            raw_x.formats[0].url.as_deref(),
+            Some("https://pbs.twimg.com/media/Abc1.jpg?name=orig")
+        );
+        assert_eq!(
+            raw_x.formats[1].url.as_deref(),
+            Some("https://pbs.twimg.com/media/Abc2.png?name=orig")
+        );
+        assert_eq!(raw_x.formats[1].ext.as_deref(), Some("png"));
+        let x_media = normalize_media_info(&raw_x, &x_url);
+        assert!(!crate::core::platform::x::is_likely_x_animated_gif(
+            &x_media.formats,
+            x_media.duration_seconds,
+            Some(&x_media.title)
+        ));
+
+        let fx_json = r#"{
+            "code": 200,
+            "tweet": {
+                "id": "1888888888888888888",
+                "text": "Foto FxTwitter",
+                "author": { "screen_name": "rustlang", "name": "Rust" },
+                "media": {
+                    "photos": [
+                        { "url": "https://pbs.twimg.com/media/Fx1.jpg", "width": 1600, "height": 900 }
+                    ]
+                }
+            }
+        }"#;
+        let raw_fx =
+            parse_fxtwitter_api_json(fx_json, "1888888888888888888", &x_url.normalized_url)
+                .expect("fallback FxTwitter foto wajib terbaca");
+        assert_eq!(raw_fx.formats.len(), 1);
+        assert_eq!(
+            raw_fx.formats[0].url.as_deref(),
+            Some("https://pbs.twimg.com/media/Fx1.jpg?name=orig")
+        );
+    }
+
+    #[test]
+    fn parses_pinterest_photo_pin_idea_carousel_and_facebook_photos() {
+        let pin_photo_json = r#"{
+            "resource_response": {
+                "data": {
+                    "id": "9988776655",
+                    "title": "Poster Minimalis",
+                    "pinner": { "full_name": "Desain Studio", "username": "desain" },
+                    "images": { "orig": { "url": "https://i.pinimg.com/originals/11/22/poster.jpg", "width": 1200, "height": 1800 } }
+                }
+            }
+        }"#;
+        let raw_pin = parse_pinterest_pin_json(
+            pin_photo_json,
+            "9988776655",
+            "https://www.pinterest.com/pin/9988776655/",
+        )
+        .expect("Pin foto Pinterest wajib terbaca");
+        assert_eq!(raw_pin.ext.as_deref(), Some("jpg"));
+        assert_eq!(raw_pin.formats.len(), 1);
+        assert_eq!(raw_pin.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(raw_pin.formats[0].width, Some(1200));
+
+        let idea_pin_json = r#"{
+            "resource_response": {
+                "data": {
+                    "id": "9988776656",
+                    "title": "Idea Pin 2 Slide",
+                    "story_pin_data": {
+                        "pages": [
+                            { "image": { "images": { "orig": { "url": "https://i.pinimg.com/originals/s1.jpg", "width": 1080, "height": 1920 } } } },
+                            { "image": { "images": { "orig": { "url": "https://i.pinimg.com/originals/s2.jpg", "width": 1080, "height": 1920 } } } }
+                        ]
+                    }
+                }
+            }
+        }"#;
+        let raw_idea = parse_pinterest_pin_json(
+            idea_pin_json,
+            "9988776656",
+            "https://www.pinterest.com/pin/9988776656/",
+        )
+        .expect("Idea Pin multi-foto wajib terbaca");
+        assert_eq!(raw_idea.formats.len(), 2);
+        assert_eq!(raw_idea.formats[0].resolution.as_deref(), Some("Foto 1/2"));
+        assert_eq!(raw_idea.formats[1].resolution.as_deref(), Some("Foto 2/2"));
+
+        let fb_photo_html = r#"<html><head><meta property="og:title" content="Foto Wisata | Facebook"/></head><body>
+            "photo_image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/avatar_s40x40.jpg","width":40,"height":40}
+            "photo_image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/foto_gunung_1.jpg","width":1080,"height":1350}
+            "photo_image":{"uri":"https:\/\/scontent.xx.fbcdn.net\/v\/foto_gunung_2.jpg","width":1080,"height":1350}
+        </body></html>"#;
+        let raw_fb = parse_facebook_html(
+            fb_photo_html,
+            "1234567890",
+            "https://www.facebook.com/photo/?fbid=1234567890",
+        )
+        .expect("foto Facebook wajib terbaca & menyaring avatar kecil");
+        assert_eq!(raw_fb.ext.as_deref(), Some("jpg"));
+        assert_eq!(raw_fb.formats.len(), 2);
+        assert_eq!(raw_fb.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(
+            raw_fb.formats[0].url.as_deref(),
+            Some("https://scontent.xx.fbcdn.net/v/foto_gunung_1.jpg")
+        );
+        assert_eq!(raw_fb.formats[1].resolution.as_deref(), Some("Foto 2/2"));
     }
 }

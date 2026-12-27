@@ -1888,8 +1888,10 @@ fn show_persistent_composer(
                     PrefetchBadgeState::Idle => {
                         if parsed.kind_hint == MediaKind::Playlist {
                             "Playlist · Ketuk untuk buka".to_string()
+                        } else if parsed.kind_hint == MediaKind::Carousel {
+                            "Foto & media publik · Ketuk untuk pilih".to_string()
                         } else {
-                            "Video publik · Ketuk untuk pilih format".to_string()
+                            "Media publik · Ketuk untuk pilih format".to_string()
                         }
                     }
                 };

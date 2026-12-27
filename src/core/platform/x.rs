@@ -39,7 +39,10 @@ pub fn is_likely_x_animated_gif(
         return true;
     }
 
-    let video_formats: Vec<&FormatOption> = formats.iter().filter(|f| !f.is_audio_only).collect();
+    let video_formats: Vec<&FormatOption> = formats
+        .iter()
+        .filter(|f| !f.is_audio_only && f.vcodec.as_deref() != Some("image"))
+        .collect();
     let has_any_audio = formats.iter().any(|f| f.has_audio || f.is_audio_only);
     if !video_formats.is_empty() && !has_any_audio {
         // GIF di X selalu tidak memiliki audio dan umumnya berdurasi pendek (<= 60 dtk atau None).

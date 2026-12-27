@@ -196,6 +196,33 @@ pub fn parse_facebook_url(raw: &str) -> Option<ParsedPlatformUrl> {
             ))
         }
 
+        // facebook.com/photo?fbid=<id>, /photo/?fbid=<id>, atau /photo.php?fbid=<id>
+        ["photo"] | ["photo.php"] => {
+            let fbid = query_param(&url, "fbid").filter(|id| is_valid_numeric_id(id))?;
+            Some(build_result_with_kind(
+                original_url,
+                format!("https://www.facebook.com/photo/?fbid={fbid}"),
+                fbid,
+                MediaKind::Carousel,
+                false,
+            ))
+        }
+
+        // facebook.com/permalink.php?story_fbid=<id>&id=<page_id>
+        ["permalink.php"] => {
+            let story_id = query_param(&url, "story_fbid").filter(|id| is_valid_post_id(id))?;
+            let page_id = query_param(&url, "id").filter(|id| is_valid_numeric_id(id))?;
+            Some(build_result_with_kind(
+                original_url,
+                format!(
+                    "https://www.facebook.com/permalink.php?story_fbid={story_id}&id={page_id}"
+                ),
+                story_id,
+                MediaKind::Carousel,
+                false,
+            ))
+        }
+
         // facebook.com/video.php?v=<id>
         ["video.php"] => {
             let video_id = query_param(&url, "v").filter(|id| is_valid_numeric_id(id))?;
@@ -223,10 +250,16 @@ pub fn parse_facebook_url(raw: &str) -> Option<ParsedPlatformUrl> {
 
         // facebook.com/share/r/<code>, /share/v/<code>, atau /share/p/<code>
         ["share", kind @ ("r" | "v" | "p"), code] if is_valid_share_code(code) => {
-            Some(build_result(
+            let media_kind = if *kind == "p" {
+                MediaKind::Carousel
+            } else {
+                MediaKind::Video
+            };
+            Some(build_result_with_kind(
                 original_url,
                 format!("https://www.facebook.com/share/{kind}/{code}"),
                 (*code).to_string(),
+                media_kind,
                 true,
             ))
         }
@@ -261,6 +294,39 @@ pub fn parse_facebook_url(raw: &str) -> Option<ParsedPlatformUrl> {
             ))
         }
 
+        // facebook.com/<page>/posts/<id> (numerik maupun pfbid0...)
+        [page, "posts", id] if is_valid_page_slug(page) && is_valid_post_id(id) => {
+            Some(build_result_with_kind(
+                original_url,
+                format!("https://www.facebook.com/{page}/posts/{id}"),
+                (*id).to_string(),
+                MediaKind::Carousel,
+                false,
+            ))
+        }
+
+        // facebook.com/<page>/photos/<id> atau /<page>/photos/<album>/<id>
+        [page, "photos", id] if is_valid_page_slug(page) && is_valid_post_id(id) => {
+            Some(build_result_with_kind(
+                original_url,
+                format!("https://www.facebook.com/{page}/photos/{id}"),
+                (*id).to_string(),
+                MediaKind::Carousel,
+                false,
+            ))
+        }
+        [page, "photos", album, id]
+            if is_valid_page_slug(page) && !album.is_empty() && is_valid_post_id(id) =>
+        {
+            Some(build_result_with_kind(
+                original_url,
+                format!("https://www.facebook.com/{page}/photos/{album}/{id}"),
+                (*id).to_string(),
+                MediaKind::Carousel,
+                false,
+            ))
+        }
+
         _ => None,
     }
 }
@@ -271,16 +337,39 @@ fn build_result(
     content_id: String,
     is_short_link: bool,
 ) -> ParsedPlatformUrl {
+    build_result_with_kind(
+        original_url,
+        normalized_url,
+        content_id,
+        MediaKind::Video,
+        is_short_link,
+    )
+}
+
+fn build_result_with_kind(
+    original_url: String,
+    normalized_url: String,
+    content_id: String,
+    kind_hint: MediaKind,
+    is_short_link: bool,
+) -> ParsedPlatformUrl {
     ParsedPlatformUrl {
         platform: Platform::Facebook,
         original_url,
         normalized_url,
         content_id: Some(content_id),
-        kind_hint: MediaKind::Video,
+        kind_hint,
         is_short_link,
         has_playlist: false,
         playlist_id: None,
     }
+}
+
+fn is_valid_post_id(candidate: &str) -> bool {
+    (5..=128).contains(&candidate.len())
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_valid_numeric_id(candidate: &str) -> bool {
@@ -500,5 +589,39 @@ mod tests {
             ),
             "Reel Facebook KreatorID (987654321098765)"
         );
+    }
+
+    #[test]
+    fn parses_facebook_photo_and_post_urls() {
+        let photo =
+            parse_facebook_url("https://www.facebook.com/photo/?fbid=123456789012345&set=a.111")
+                .expect("should parse /photo/?fbid=");
+        assert_eq!(photo.kind_hint, MediaKind::Carousel);
+        assert_eq!(photo.content_id.as_deref(), Some("123456789012345"));
+        assert_eq!(
+            photo.normalized_url,
+            "https://www.facebook.com/photo/?fbid=123456789012345"
+        );
+
+        let post = parse_facebook_url(
+            "https://www.facebook.com/Meta.Official/posts/pfbid02AbCdEfGhIjKlMnOpQr123456",
+        )
+        .expect("should parse /<page>/posts/pfbid...");
+        assert_eq!(post.kind_hint, MediaKind::Carousel);
+        assert_eq!(
+            post.content_id.as_deref(),
+            Some("pfbid02AbCdEfGhIjKlMnOpQr123456")
+        );
+
+        let album_photo = parse_facebook_url(
+            "https://www.facebook.com/Meta.Official/photos/a.1234567/987654321098765/",
+        )
+        .expect("should parse /<page>/photos/<album>/<id>");
+        assert_eq!(album_photo.kind_hint, MediaKind::Carousel);
+        assert_eq!(album_photo.content_id.as_deref(), Some("987654321098765"));
+
+        let share_p = parse_facebook_url("https://www.facebook.com/share/p/1A2b3C4d5E")
+            .expect("should parse /share/p/");
+        assert_eq!(share_p.kind_hint, MediaKind::Carousel);
     }
 }

@@ -556,8 +556,141 @@ fn extract_meta_tag_content(html: &str, property_name: &str) -> Option<String> {
     None
 }
 
-/// Mem-parsing HTML halaman publik Threads (`og:video` / `video_versions`) menjadi `RawYtDlpMetadata`
-/// beserta URL stream MP4 publik Meta CDN ketika `yt-dlp` belum memiliki extractor bawaan Threads.
+/// Memeriksa apakah URL gambar publik berasal dari CDN foto resmi Meta (menolak logo/ikon statis).
+pub fn is_allowed_meta_cdn_image_url(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if !is_allowed_meta_cdn_video_url(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.contains("static.cdninstagram.com")
+        || lower.contains("static.xx.fbcdn.net")
+        || lower.contains("/rsrc.php")
+        || lower.contains("emoji.php")
+        || lower.contains("safe_image.php")
+        || lower.contains("fb_icon")
+        || lower.contains("ig_logo")
+        || lower.contains("threads_logo"))
+}
+
+fn extract_threads_image_candidates(html: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
+    let mut results: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+
+    let canonical_key = |url: &str| -> String {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()).map(ToString::to_string))
+            })
+            .unwrap_or_else(|| url.to_string())
+    };
+
+    let mut cursor = 0usize;
+    while let Some(rel) = html[cursor..].find("\"image_versions2\"") {
+        let start = cursor + rel;
+        let search_end = (start + 12_000).min(html.len());
+        let mut safe_end = search_end;
+        while safe_end > start && !html.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        let window = &html[start..safe_end];
+        if let Some(cand_rel) = window.find("\"candidates\"") {
+            if let Some(br_rel) = window[cand_rel..].find('[') {
+                let arr_start = cand_rel + br_rel;
+                if let Some(arr_close) = window[arr_start..].find(']') {
+                    let block = &window[arr_start..=arr_start + arr_close];
+                    // Parsing objek kandidat lewat serde_json bila valid, fallback regex-free scanner
+                    let mut best_cand: Option<(u64, String, Option<u32>, Option<u32>)> = None;
+                    if let Ok(arr) = serde_json::from_str::<serde_json::Value>(block) {
+                        if let Some(items) = arr.as_array() {
+                            for item in items {
+                                let Some(raw_u) = item.get("url").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let url = raw_u
+                                    .replace("\\/", "/")
+                                    .replace("\\u0026", "&")
+                                    .trim()
+                                    .to_string();
+                                if !is_allowed_meta_cdn_image_url(&url) {
+                                    continue;
+                                }
+                                let w = item
+                                    .get("width")
+                                    .and_then(|v| v.as_u64())
+                                    .filter(|&v| v > 0)
+                                    .map(|v| v as u32);
+                                let h = item
+                                    .get("height")
+                                    .and_then(|v| v.as_u64())
+                                    .filter(|&v| v > 0)
+                                    .map(|v| v as u32);
+                                // Abaikan avatar profil kecil (<= 320px di kedua sisi)
+                                if let (Some(ww), Some(hh)) = (w, h) {
+                                    if ww <= 320 && hh <= 320 {
+                                        continue;
+                                    }
+                                }
+                                let area = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
+                                if best_cand.as_ref().is_none_or(|b| area > b.0) {
+                                    best_cand = Some((area, url, w, h));
+                                }
+                            }
+                        }
+                    } else {
+                        let mut u_pos = 0usize;
+                        while let Some(u_rel) = block[u_pos..].find("\"url\"") {
+                            let after_key = &block[u_pos + u_rel + 5..];
+                            if let Some(colon) = after_key.find(':') {
+                                let after_colon = after_key[colon + 1..].trim_start();
+                                if let Some(stripped) = after_colon.strip_prefix('"') {
+                                    if let Some(end_q) = stripped.find('"') {
+                                        let url = stripped[..end_q]
+                                            .replace("\\/", "/")
+                                            .replace("\\u0026", "&");
+                                        if is_allowed_meta_cdn_image_url(&url)
+                                            && best_cand.is_none()
+                                        {
+                                            best_cand = Some((0, url, None, None));
+                                        }
+                                    }
+                                }
+                            }
+                            u_pos += u_rel + 5;
+                        }
+                    }
+
+                    if let Some((_, url, w, h)) = best_cand {
+                        let key = canonical_key(&url);
+                        if !seen_keys.contains(&key) {
+                            seen_keys.push(key);
+                            results.push((url, w, h));
+                        }
+                    }
+                }
+            }
+        }
+        cursor = start + 17;
+    }
+
+    if results.is_empty() {
+        for prop in ["og:image", "twitter:image"] {
+            if let Some(img_url) = extract_meta_tag_content(html, prop) {
+                if is_allowed_meta_cdn_image_url(&img_url) {
+                    results.push((img_url, None, None));
+                    break;
+                }
+            }
+        }
+    }
+
+    results
+}
+
+/// Mem-parsing HTML halaman publik Threads (`og:video` / `video_versions` serta foto tunggal &
+/// carousel `image_versions2` / `og:image`) menjadi `RawYtDlpMetadata` beserta URL CDN Meta.
 pub fn parse_public_threads_html(
     html: &str,
     post_url: &str,
@@ -609,14 +742,6 @@ pub fn parse_public_threads_html(
         cursor = start + 16;
     }
 
-    if video_urls.is_empty() {
-        return None;
-    }
-
-    let title = extract_meta_tag_content(html, "og:title")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Threads Public Video".to_string());
-    let thumbnail = extract_meta_tag_content(html, "og:image");
     let post_id = url::Url::parse(post_url)
         .ok()
         .and_then(|u| {
@@ -625,20 +750,82 @@ pub fn parse_public_threads_html(
         })
         .unwrap_or_else(|| "threads".to_string());
 
-    let formats: Vec<RawYtDlpFormat> = video_urls
-        .iter()
-        .enumerate()
-        .map(|(idx, stream_url)| RawYtDlpFormat {
-            format_id: format!("threads-{idx}"),
+    if !video_urls.is_empty() {
+        let title = extract_meta_tag_content(html, "og:title")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Threads Public Video".to_string());
+        let thumbnail = extract_meta_tag_content(html, "og:image");
+        let formats: Vec<RawYtDlpFormat> = video_urls
+            .iter()
+            .enumerate()
+            .map(|(idx, stream_url)| RawYtDlpFormat {
+                format_id: format!("threads-{idx}"),
+                ext: Some("mp4".to_string()),
+                protocol: Some("https".to_string()),
+                height: Some(if idx == 0 { 1080 } else { 720 }),
+                vcodec: Some("h264".to_string()),
+                acodec: Some("mp4a".to_string()),
+                url: Some(stream_url.clone()),
+                ..Default::default()
+            })
+            .collect();
+
+        let meta = RawYtDlpMetadata {
+            id: post_id,
+            title: Some(title),
+            webpage_url: Some(post_url.to_string()),
+            original_url: Some(post_url.to_string()),
+            thumbnail,
             ext: Some("mp4".to_string()),
-            protocol: Some("https".to_string()),
-            height: Some(if idx == 0 { 1080 } else { 720 }),
-            vcodec: Some("h264".to_string()),
-            acodec: Some("mp4a".to_string()),
-            url: Some(stream_url.clone()),
+            formats,
             ..Default::default()
-        })
-        .collect();
+        };
+
+        return Some((meta, video_urls));
+    }
+
+    // Jika tidak ada video, ekstrak seluruh foto tunggal / carousel resolusi penuh Threads
+    let photos = extract_threads_image_candidates(html);
+    if photos.is_empty() {
+        return None;
+    }
+
+    let title = extract_meta_tag_content(html, "og:title")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Foto Publik Threads".to_string());
+    let total = photos.len();
+    let thumbnail = Some(photos[0].0.clone());
+    let mut photo_urls = Vec::with_capacity(total);
+    let mut formats = Vec::with_capacity(total);
+
+    for (idx, (img_url, w, h)) in photos.into_iter().enumerate() {
+        photo_urls.push(img_url.clone());
+        let note = if total > 1 {
+            format!("Foto {}/{total}", idx + 1)
+        } else {
+            "Foto asli".to_string()
+        };
+        let ext = if img_url.to_ascii_lowercase().contains(".png") {
+            "png"
+        } else if img_url.to_ascii_lowercase().contains(".webp") {
+            "webp"
+        } else {
+            "jpg"
+        };
+        formats.push(RawYtDlpFormat {
+            format_id: format!("threads-photo-{}", idx + 1),
+            ext: Some(ext.to_string()),
+            protocol: Some("https".to_string()),
+            format_note: Some(note.clone()),
+            resolution: Some(note),
+            width: w,
+            height: h,
+            vcodec: Some("image".to_string()),
+            acodec: Some("none".to_string()),
+            url: Some(img_url),
+            ..Default::default()
+        });
+    }
 
     let meta = RawYtDlpMetadata {
         id: post_id,
@@ -646,12 +833,14 @@ pub fn parse_public_threads_html(
         webpage_url: Some(post_url.to_string()),
         original_url: Some(post_url.to_string()),
         thumbnail,
-        ext: Some("mp4".to_string()),
+        ext: Some("jpg".to_string()),
+        extractor: Some("Threads".to_string()),
+        extractor_key: Some("Threads".to_string()),
         formats,
         ..Default::default()
     };
 
-    Some((meta, video_urls))
+    Some((meta, photo_urls))
 }
 
 /// Fallback publik Threads murni Rust berbasis `ureq` (tanpa dependensi eksternal `curl`)
@@ -1189,5 +1378,43 @@ mod tests {
         );
         assert_eq!(urls[1], "https://video.fbcdn.net/v/clip2.mp4&x=1");
         assert_eq!(meta.formats.len(), 2);
+    }
+
+    #[test]
+    fn parse_public_threads_html_extracts_single_and_carousel_photos_ignoring_avatars() {
+        let html = r#"
+<html><head>
+<meta property="og:title" content="Galeri Kopi Pagi" />
+</head><body>
+<script>
+{"image_versions2":{"candidates":[{"url":"https:\/\/scontent.cdninstagram.com\/avatar.jpg","width":150,"height":150}]}}
+{"image_versions2":{"candidates":[
+  {"url":"https:\/\/scontent.cdninstagram.com\/v\/photo_a_sm.jpg","width":480,"height":600},
+  {"url":"https:\/\/scontent.cdninstagram.com\/v\/photo_a_hd.jpg","width":1080,"height":1350}
+]}}
+{"image_versions2":{"candidates":[
+  {"url":"https:\/\/scontent.cdninstagram.com\/v\/photo_b_hd.jpg","width":1080,"height":1350}
+]}}
+</script>
+</body></html>
+"#;
+        let (meta, urls) =
+            parse_public_threads_html(html, "https://www.threads.com/@kopi/post/ThPhoto12345")
+                .expect("carousel foto Threads harus terbaca");
+        assert_eq!(meta.ext.as_deref(), Some("jpg"));
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls[0],
+            "https://scontent.cdninstagram.com/v/photo_a_hd.jpg"
+        );
+        assert_eq!(
+            urls[1],
+            "https://scontent.cdninstagram.com/v/photo_b_hd.jpg"
+        );
+        assert_eq!(meta.formats.len(), 2);
+        assert_eq!(meta.formats[0].vcodec.as_deref(), Some("image"));
+        assert_eq!(meta.formats[0].resolution.as_deref(), Some("Foto 1/2"));
+        assert_eq!(meta.formats[1].resolution.as_deref(), Some("Foto 2/2"));
+        assert_eq!(meta.formats[0].width, Some(1080));
     }
 }
