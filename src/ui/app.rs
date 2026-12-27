@@ -1763,6 +1763,38 @@ impl SimpanApp {
                                 self.hydration_channels.remove(&completed_norm);
                                 self.clipboard_dismissed_url = Some(completed_norm);
                                 self.clipboard_suggestion = None;
+
+                                #[cfg(target_os = "android")]
+                                {
+                                    let is_photo = !task.gallery_items.is_empty()
+                                        || task.file_ext.as_deref().is_some_and(|e| {
+                                            matches!(
+                                                e.trim().to_ascii_lowercase().as_str(),
+                                                "jpg" | "jpeg" | "png" | "webp"
+                                            )
+                                        });
+                                    let is_audio_or_sub =
+                                        matches!(
+                                            task.request.preset,
+                                            DownloadQualityPreset::AudioMp3
+                                                | DownloadQualityPreset::AudioM4a
+                                                | DownloadQualityPreset::SubtitleOnly
+                                        ) || task.file_ext.as_deref().is_some_and(|e| {
+                                            matches!(
+                                                e.trim().to_ascii_lowercase().as_str(),
+                                                "mp3" | "m4a" | "ogg" | "opus" | "srt" | "vtt"
+                                            )
+                                        });
+                                    if !is_photo && !is_audio_or_sub {
+                                        if let Some(path) = task.output_path.clone() {
+                                            self.video_player.prewarm_video_poster(
+                                                &path,
+                                                self.runtime.handle(),
+                                                &self.ctx,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             DownloadStatus::Cancelled => {
                                 task.error_message = None;
@@ -2058,16 +2090,23 @@ impl SimpanApp {
         if self.tasks.is_empty()
             && !self.download_options.open
             && !self.photo_viewer.open
+            && !self.video_player.open
             && !self.history_modal.open
         {
+            self.video_player.retain_prewarm(&HashSet::new());
             self.thumbnails.retain_urls(&HashSet::new())
         } else {
+            let mut keep_video_paths = HashSet::new();
             let mut keep = HashSet::new();
             for task in &self.tasks {
                 if let Some(url) = task.thumbnail_url.as_deref() {
                     keep.insert(url.trim().to_string());
                 }
+                if let Some(path) = task.output_path.as_deref() {
+                    keep_video_paths.insert(path.trim().to_string());
+                }
             }
+            self.video_player.retain_prewarm(&keep_video_paths);
             if self.download_options.open {
                 if let Some(m) = self.download_options.media.as_ref() {
                     if let Some(url) = m.thumbnail_url.as_deref() {
@@ -2118,6 +2157,7 @@ impl SimpanApp {
         self.drain_events();
         self.thumbnails.poll(ctx);
         self.photo_viewer.poll_prewarm(ctx);
+        self.video_player.poll_prewarm(ctx);
         self.poll_clipboard_if_enabled();
 
         if let Some((candidate_url, is_playlist, since)) = self.prefetch_debounce_candidate.clone()

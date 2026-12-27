@@ -9,14 +9,22 @@
 //!   tombol kembali `<`, judul 1 baris, 1 tombol bulat Putar/Jeda/Ulang di tengah, 1 baris
 //!   seekbar ramping di bawah, ketuk 2x `-5/+5 dtk`, dan geser turun untuk tutup.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc;
+
 use egui::epaint::{Mesh, RectShape};
 use egui::{
-    pos2, vec2, Align2, Area, Color32, Context, CornerRadius, FontId, Id, Key, Order, Painter,
-    Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Vec2,
+    pos2, vec2, Align2, Area, Color32, ColorImage, Context, CornerRadius, FontId, Id, Key, Order,
+    Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureId,
+    TextureOptions, Vec2,
 };
 
-use crate::core::android_media_player::{NativeMediaPlayer, PlaybackSnapshot};
+use crate::core::android_media_player::{
+    extract_video_first_frame_hd, NativeMediaPlayer, PlaybackSnapshot,
+};
 use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
+
+const MAX_PREWARM_POSTERS: usize = 3;
 
 const OPEN_ANIM_SECS: f32 = 0.25;
 const CLOSE_ANIM_SECS: f32 = 0.21;
@@ -182,6 +190,12 @@ pub struct VideoPlayerState {
     pub is_audio_only_hint: bool,
     player: Option<NativeMediaPlayer>,
     video_tex: Option<TextureHandle>,
+    poster_hd_tex: Option<TextureHandle>,
+    prewarm_posters: HashMap<String, TextureHandle>,
+    prewarm_order: VecDeque<String>,
+    prewarm_in_flight: HashSet<String>,
+    prewarm_tx: mpsc::Sender<(String, Option<ColorImage>)>,
+    prewarm_rx: mpsc::Receiver<(String, Option<ColorImage>)>,
     last_frame_seq: u64,
     origin_rect: Option<Rect>,
     transition: TransitionPhase,
@@ -213,6 +227,7 @@ impl Default for VideoPlayerState {
 
 impl VideoPlayerState {
     pub fn new() -> Self {
+        let (prewarm_tx, prewarm_rx) = mpsc::channel();
         Self {
             open: false,
             title: String::new(),
@@ -221,6 +236,12 @@ impl VideoPlayerState {
             is_audio_only_hint: false,
             player: None,
             video_tex: None,
+            poster_hd_tex: None,
+            prewarm_posters: HashMap::new(),
+            prewarm_order: VecDeque::new(),
+            prewarm_in_flight: HashSet::new(),
+            prewarm_tx,
+            prewarm_rx,
             last_frame_seq: 0,
             origin_rect: None,
             transition: TransitionPhase::Open,
@@ -245,6 +266,73 @@ impl VideoPlayerState {
         }
     }
 
+    /// Menerima Frame 0 HD hasil pra-ekstraksi latar belakang ke cache tekstur ringan (maks 3 video).
+    pub fn poll_prewarm(&mut self, ctx: &Context) {
+        while let Ok((path, maybe_img)) = self.prewarm_rx.try_recv() {
+            self.prewarm_in_flight.remove(&path);
+            let Some(img) = maybe_img else {
+                continue;
+            };
+            let handle = ctx.load_texture(
+                format!("video_poster_hd:{path}"),
+                img,
+                TextureOptions::LINEAR,
+            );
+            if self.open && self.source_path == path && self.poster_hd_tex.is_none() {
+                self.poster_hd_tex = Some(handle.clone());
+            }
+            if !self.prewarm_posters.contains_key(&path) {
+                self.prewarm_order.push_back(path.clone());
+            }
+            self.prewarm_posters.insert(path, handle);
+            while self.prewarm_posters.len() > MAX_PREWARM_POSTERS {
+                if let Some(oldest) = self.prewarm_order.pop_front() {
+                    self.prewarm_posters.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Menjadwalkan pra-ekstraksi 1 Frame 0 HD (~35 ms) di thread latar belakang tepat setelah
+    /// video selesai diunduh sehingga mengetuk kartu langsung menampilkan gambar tajam 1:1.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn prewarm_video_poster(
+        &mut self,
+        source_path: &str,
+        runtime: &tokio::runtime::Handle,
+        ctx: &Context,
+    ) {
+        let trimmed = source_path.trim();
+        if trimmed.is_empty()
+            || self.prewarm_posters.contains_key(trimmed)
+            || self.prewarm_in_flight.contains(trimmed)
+            || self.prewarm_in_flight.len() >= 2
+        {
+            return;
+        }
+        let path_owned = trimmed.to_string();
+        self.prewarm_in_flight.insert(path_owned.clone());
+        let tx = self.prewarm_tx.clone();
+        let ctx_clone = ctx.clone();
+        runtime.spawn_blocking(move || {
+            let img = extract_video_first_frame_hd(&path_owned);
+            let _ = tx.send((path_owned, img));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    /// Mempertahankan cache poster HD hanya untuk daftar tugas video yang masih tampil di beranda.
+    pub fn retain_prewarm(&mut self, keep_paths: &HashSet<String>) {
+        self.prewarm_posters.retain(|k, _| keep_paths.contains(k));
+        self.prewarm_order.retain(|k| keep_paths.contains(k));
+        if self.prewarm_posters.is_empty() {
+            self.prewarm_posters.shrink_to_fit();
+            self.prewarm_order.shrink_to_fit();
+        }
+    }
+
     /// Membuka berkas video atau audio langsung di pemutar bawaan Simpan.
     #[allow(clippy::too_many_arguments)]
     pub fn open_media(
@@ -259,6 +347,7 @@ impl VideoPlayerState {
     ) {
         self.stop_player_only();
         self.title = title;
+        self.poster_hd_tex = self.prewarm_posters.get(source_path.trim()).cloned();
         self.source_path = source_path.clone();
         self.thumbnail_url = thumbnail_url;
         self.is_audio_only_hint = is_audio_only;
@@ -336,6 +425,7 @@ impl VideoPlayerState {
         self.stop_player_only();
         self.open = false;
         self.video_tex = None;
+        self.poster_hd_tex = None;
         self.last_frame_seq = 0;
         self.origin_rect = None;
         self.transition = TransitionPhase::Open;
@@ -433,8 +523,9 @@ pub fn show_video_player_modal(
         return VideoPlayerAction::Closed;
     }
 
-    // Begitu animasi buka mendarat halus (open_t >= 0.88), nyalakan video + audio serentak 0 ms!
-    if open_t >= 0.88 && closing_state.is_none() {
+    // Mulai nyalakan pemutaran lebih dini (open_t >= 0.68, ~115 ms) sementara Frame 0 HD sudah
+    // tajam dari cache prewarm, sehingga tepat saat layar penuh mendarat video langsung bergerak!
+    if open_t >= 0.68 && closing_state.is_none() {
         if state.pending_autoplay {
             state.pending_autoplay = false;
             if let Some(ref p) = state.player {
@@ -568,13 +659,21 @@ pub fn show_video_player_modal(
         ctx.request_repaint();
     }
 
+    // Prioritaskan Frame 0 HD asli video (tajam 1:1 tanpa buram); fallback ke ThumbnailCache
+    // hanya jika pengguna mengetuk seketika sebelum pra-ekstraksi ~35 ms rampung.
     let poster_tex: Option<(TextureId, [usize; 2])> = state
-        .thumbnail_url
-        .as_deref()
-        .and_then(|u| thumbnails.get_or_request(u, proxy_url, runtime, ctx))
-        .map(|h| (h.id(), h.size()));
-    // Selama Hero Expand (open_t < 0.88), kunci pada poster_tex agar nol loncatan rasio di tengah gerak
-    let active_tex: Option<(TextureId, [usize; 2])> = if open_t < 0.88 && poster_tex.is_some() {
+        .poster_hd_tex
+        .as_ref()
+        .map(|h| (h.id(), h.size()))
+        .or_else(|| {
+            state
+                .thumbnail_url
+                .as_deref()
+                .and_then(|u| thumbnails.get_or_request(u, proxy_url, runtime, ctx))
+                .map(|h| (h.id(), h.size()))
+        });
+    // Selama awal Hero Expand (open_t < 0.72), kunci pada poster HD agar nol loncatan di tengah gerak
+    let active_tex: Option<(TextureId, [usize; 2])> = if open_t < 0.72 && poster_tex.is_some() {
         poster_tex
     } else {
         state

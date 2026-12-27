@@ -497,7 +497,12 @@ pub fn normalize_pcm_to_i16_bytes(
 
 /// Pemutar media native lintas-platform (aktif penuh di Android via NDK `libmediandk`, stub ringan di desktop).
 #[cfg(target_os = "android")]
-pub use android_imp::NativeMediaPlayer;
+pub use android_imp::{extract_video_first_frame_hd, NativeMediaPlayer};
+
+#[cfg(not(target_os = "android"))]
+pub fn extract_video_first_frame_hd(_uri: &str) -> Option<ColorImage> {
+    None
+}
 
 #[cfg(not(target_os = "android"))]
 pub struct NativeMediaPlayer {
@@ -793,6 +798,9 @@ mod android_imp {
     }
 
     struct ExtractorGuard(*mut AMediaExtractor);
+    // SAFETY: `ExtractorGuard` memegang kepemilikan eksklusif pointer `AMediaExtractor` yang
+    // dipindahkan sekali dari thread probe ke thread dekode video tanpa akses konkuren.
+    unsafe impl Send for ExtractorGuard {}
     impl Drop for ExtractorGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -1090,7 +1098,7 @@ mod android_imp {
         duration_us: i64,
     }
 
-    fn probe_tracks(uri: &str, fallback_us: i64) -> Result<TrackSummary, String> {
+    fn probe_tracks(uri: &str, fallback_us: i64) -> Result<(TrackSummary, ExtractorGuard), String> {
         let ex = open_extractor_for_uri(uri)?;
         let count = unsafe { AMediaExtractor_getTrackCount(ex.0) };
         let mut summary = TrackSummary {
@@ -1146,12 +1154,165 @@ mod android_imp {
         if summary.video_idx.is_none() && summary.audio_idx.is_none() {
             return Err("Berkas tidak memiliki trek video maupun audio yang didukung.".to_string());
         }
-        Ok(summary)
+        Ok((summary, ex))
+    }
+
+    /// Mengekstrak 1 frame video pertama beresolusi penuh (hingga 720x1024 px) secara senyap
+    /// dari berkas video lokal memakai dekoder hardware `AMediaCodec` agar saat pengguna
+    /// mengetuk kartu video, Frame 0 langsung 100% tajam HD tanpa pernah tampil buram.
+    pub fn extract_video_first_frame_hd(uri: &str) -> Option<egui::ColorImage> {
+        let (summary, ex) = probe_tracks(uri, 0).ok()?;
+        let v_idx = summary.video_idx?;
+        let v_mime = summary.video_mime?;
+        if unsafe { AMediaExtractor_selectTrack(ex.0, v_idx) } != AMEDIA_OK {
+            return None;
+        }
+        let track_fmt_raw = unsafe { AMediaExtractor_getTrackFormat(ex.0, v_idx) };
+        if track_fmt_raw.is_null() {
+            return None;
+        }
+        let track_fmt = FormatGuard(track_fmt_raw);
+        let c_mime = CString::new(v_mime.as_str()).ok()?;
+        let codec_raw = unsafe { AMediaCodec_createDecoderByType(c_mime.as_ptr()) };
+        if codec_raw.is_null() {
+            return None;
+        }
+        let codec = CodecGuard(codec_raw);
+        unsafe {
+            AMediaFormat_setInt32(
+                track_fmt.0,
+                c"color-format".as_ptr(),
+                COLOR_FORMAT_YUV420_FLEXIBLE,
+            );
+        }
+        if unsafe {
+            AMediaCodec_configure(codec.0, track_fmt.0, ptr::null_mut(), ptr::null_mut(), 0)
+        } != AMEDIA_OK
+        {
+            return None;
+        }
+        if unsafe { AMediaCodec_start(codec.0) } != AMEDIA_OK {
+            return None;
+        }
+
+        let init_w = summary.video_width.max(2);
+        let init_h = summary.video_height.max(2);
+        let mut layout = ByteBufferLayout {
+            width: init_w,
+            height: init_h,
+            stride: init_w as usize,
+            slice_height: init_h as usize,
+            crop_left: 0,
+            crop_top: 0,
+            crop_width: init_w,
+            crop_height: init_h,
+            color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
+            color_space: YuvColorSpace::resolve(
+                summary.video_color_std,
+                summary.video_color_range,
+                init_w,
+                init_h,
+            ),
+            image2: None,
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(650);
+        let mut input_eos = false;
+        let mut packets_fed = 0u32;
+
+        while Instant::now() < deadline {
+            if !input_eos && packets_fed < 24 {
+                let in_idx = unsafe { AMediaCodec_dequeueInputBuffer(codec.0, 2_000) };
+                if in_idx >= 0 {
+                    let mut cap = 0usize;
+                    let in_ptr =
+                        unsafe { AMediaCodec_getInputBuffer(codec.0, in_idx as usize, &mut cap) };
+                    if !in_ptr.is_null() && cap > 0 {
+                        let sample_size =
+                            unsafe { AMediaExtractor_readSampleData(ex.0, in_ptr, cap) };
+                        if sample_size < 0 {
+                            unsafe {
+                                let _ = AMediaCodec_queueInputBuffer(
+                                    codec.0,
+                                    in_idx as usize,
+                                    0,
+                                    0,
+                                    0,
+                                    BUFFER_FLAG_END_OF_STREAM,
+                                );
+                            }
+                            input_eos = true;
+                        } else {
+                            let pts = unsafe { AMediaExtractor_getSampleTime(ex.0) }.max(0) as u64;
+                            let flags = unsafe { AMediaExtractor_getSampleFlags(ex.0) };
+                            unsafe {
+                                let _ = AMediaCodec_queueInputBuffer(
+                                    codec.0,
+                                    in_idx as usize,
+                                    0,
+                                    sample_size as usize,
+                                    pts,
+                                    flags,
+                                );
+                                let _ = AMediaExtractor_advance(ex.0);
+                            }
+                            packets_fed += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut info = AMediaCodecBufferInfo::default();
+            let out_idx = unsafe { AMediaCodec_dequeueOutputBuffer(codec.0, &mut info, 8_000) };
+            if out_idx == INFO_OUTPUT_FORMAT_CHANGED {
+                let fmt_raw = unsafe { AMediaCodec_getOutputFormat(codec.0) };
+                if !fmt_raw.is_null() {
+                    let fmt = FormatGuard(fmt_raw);
+                    layout = unsafe {
+                        parse_output_layout(
+                            fmt.0,
+                            layout.width,
+                            layout.height,
+                            summary.video_color_std,
+                            summary.video_color_range,
+                        )
+                    };
+                }
+            } else if out_idx >= 0 {
+                let mut out_size = 0usize;
+                let out_ptr = unsafe {
+                    AMediaCodec_getOutputBuffer(codec.0, out_idx as usize, &mut out_size)
+                };
+                let img = if !out_ptr.is_null() && info.size > 0 {
+                    let off = info.offset.max(0) as usize;
+                    let end = off.saturating_add(info.size as usize).min(out_size);
+                    if end > off {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(out_ptr.add(off), end - off) };
+                        decode_byte_buffer_frame(slice, layout, summary.video_rotation)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                unsafe {
+                    let _ = AMediaCodec_releaseOutputBuffer(codec.0, out_idx as usize, false);
+                }
+                if img.is_some() {
+                    return img;
+                }
+                if (info.flags & BUFFER_FLAG_END_OF_STREAM) != 0 {
+                    break;
+                }
+            }
+        }
+        None
     }
 
     fn coordinator_thread(source_uri: String, fallback_us: i64, shared: Arc<PlayerShared>) {
-        let summary = match probe_tracks(&source_uri, fallback_us) {
-            Ok(s) => s,
+        let (summary, probed_ex) = match probe_tracks(&source_uri, fallback_us) {
+            Ok(pair) => pair,
             Err(err) => {
                 if let Ok(mut st) = shared.state.lock() {
                     st.error = Some(err);
@@ -1161,6 +1322,7 @@ mod android_imp {
                 return;
             }
         };
+        let mut reusable_ex = Some(probed_ex);
 
         let rot = summary.video_rotation.rem_euclid(360);
         let (disp_w, disp_h) = if rot == 90 || rot == 270 {
@@ -1194,10 +1356,13 @@ mod android_imp {
             let v_rot = summary.video_rotation;
             let v_cs = summary.video_color_std;
             let v_cr = summary.video_color_range;
+            let v_ex = reusable_ex.take();
             if let Ok(h) = thread::Builder::new()
                 .name("simpan-video-dec".into())
                 .spawn(move || {
-                    video_decode_thread(uri_v, v_idx, v_mime, v_w, v_h, v_rot, v_cs, v_cr, sh_v);
+                    video_decode_thread(
+                        uri_v, v_ex, v_idx, v_mime, v_w, v_h, v_rot, v_cs, v_cr, sh_v,
+                    );
                 })
             {
                 child_handles.push(h);
@@ -1490,6 +1655,7 @@ mod android_imp {
     #[allow(clippy::too_many_arguments)]
     fn video_decode_thread(
         uri: String,
+        initial_ex: Option<ExtractorGuard>,
         track_idx: usize,
         mime: String,
         init_w: u32,
@@ -1499,10 +1665,11 @@ mod android_imp {
         init_color_range: Option<i32>,
         shared: Arc<PlayerShared>,
     ) {
-        // Mulai langsung dengan Hardware ByteBuffer + `MediaImage2` (`image-data`) agar start
-        // instan (~40 ms) dan bebas gagal lock AFBC; fallback otomatis ke `AImageReader` bila perlu.
+        // Mulai langsung dengan Hardware ByteBuffer + `MediaImage2` (`image-data`) memakai
+        // `AMediaExtractor` yang sudah terbuka dari probe (hemat 1x openFileDescriptor + parse moov).
         if run_video_loop(
             &uri,
+            initial_ex,
             track_idx,
             &mime,
             init_w,
@@ -1518,6 +1685,7 @@ mod android_imp {
         {
             if let Err(err) = run_video_loop(
                 &uri,
+                None,
                 track_idx,
                 &mime,
                 init_w,
@@ -1542,6 +1710,7 @@ mod android_imp {
     #[allow(clippy::too_many_arguments)]
     fn run_video_loop(
         uri: &str,
+        initial_ex: Option<ExtractorGuard>,
         track_idx: usize,
         mime: &str,
         init_w: u32,
@@ -1552,7 +1721,10 @@ mod android_imp {
         use_image_reader: bool,
         shared: &Arc<PlayerShared>,
     ) -> Result<(), String> {
-        let ex = open_extractor_for_uri(uri)?;
+        let ex = match initial_ex {
+            Some(existing) => existing,
+            None => open_extractor_for_uri(uri)?,
+        };
         if unsafe { AMediaExtractor_selectTrack(ex.0, track_idx) } != AMEDIA_OK {
             return Err("Gagal memilih trek video.".to_string());
         }
