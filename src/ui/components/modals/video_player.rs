@@ -5,11 +5,9 @@
 //!   popup sistem Android `"Buka dengan..."`.
 //! - Memanfaatkan `egui::Mesh` 2-segitiga murni untuk latar hitam `#000000` & kanvas video
 //!   sehingga jalur cepat occluder 4-inti tetap mengunci 60 FPS.
-//! - Kontrol bersih yang otomatis tersembunyi saat menonton: tombol kembali `<`, judul 1 baris,
-//!   seekbar responsif, putar/jeda, kecepatan (`0,5x` s.d. `2,0x`), bisu/suara, ulang otomatis
-//!   (loop), sesuaikan/penuhi layar (Fit/Fill), ketuk 2x `-5/+5 dtk`, dan geser turun untuk tutup.
-
-use std::f32::consts::TAU;
+//! - Kontrol ultra-bersih bergaya galeri modern yang otomatis tersembunyi saat menonton:
+//!   tombol kembali `<`, judul 1 baris, 1 tombol bulat Putar/Jeda/Ulang di tengah, 1 baris
+//!   seekbar ramping di bawah, ketuk 2x `-5/+5 dtk`, dan geser turun untuk tutup.
 
 use egui::epaint::{Mesh, RectShape, Vertex};
 use egui::{
@@ -22,14 +20,12 @@ use crate::ui::thumbnails::{cover_uv_rect, ThumbnailCache};
 
 const OPEN_ANIM_SECS: f32 = 0.21;
 const CLOSE_ANIM_SECS: f32 = 0.18;
-const CONTROLS_AUTO_HIDE_SECS: f64 = 3.2;
+const CONTROLS_AUTO_HIDE_SECS: f64 = 3.6;
 const DOUBLE_TAP_WINDOW_SECS: f64 = 0.28;
 const SEEK_STEP_US: i64 = 5_000_000;
 const SEEK_FEEDBACK_SECS: f64 = 0.65;
 const DISMISS_DISTANCE_DP: f32 = 88.0;
 const DISMISS_VELOCITY_DP: f32 = 620.0;
-
-const SPEED_STEPS: [f32; 5] = [1.0, 1.25, 1.5, 2.0, 0.5];
 
 /// Aksi keluar dari pemutar video layar penuh ke `SimpanApp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,25 +60,6 @@ pub fn format_media_clock(us: i64) -> String {
     } else {
         format!("{mins:02}:{secs:02}")
     }
-}
-
-/// Memformat angka kecepatan pemutaran bergaya Indonesia (`1,0x`, `1,25x`, `1,5x`, `2,0x`, `0,5x`).
-pub fn format_speed_label(speed: f32) -> String {
-    if (speed - 1.25).abs() < 0.02 {
-        "1,25x".to_string()
-    } else {
-        format!("{speed:.1}x").replace('.', ",")
-    }
-}
-
-/// Memilih langkah kecepatan berikutnya secara siklis (`1,0x -> 1,25x -> 1,5x -> 2,0x -> 0,5x -> 1,0x`).
-pub fn next_playback_speed(current: f32) -> f32 {
-    for (idx, &v) in SPEED_STEPS.iter().enumerate() {
-        if (current - v).abs() < 0.05 {
-            return SPEED_STEPS[(idx + 1) % SPEED_STEPS.len()];
-        }
-    }
-    1.0
 }
 
 #[inline]
@@ -186,7 +163,6 @@ pub struct VideoPlayerState {
     last_backdrop_alpha: f32,
     controls_visible: bool,
     controls_last_touch: f64,
-    fill_screen: bool,
     scrubbing: bool,
     scrub_target_us: i64,
     last_live_scrub_time: f64,
@@ -224,7 +200,6 @@ impl VideoPlayerState {
             last_backdrop_alpha: 1.0,
             controls_visible: true,
             controls_last_touch: 0.0,
-            fill_screen: false,
             scrubbing: false,
             scrub_target_us: 0,
             last_live_scrub_time: 0.0,
@@ -265,7 +240,6 @@ impl VideoPlayerState {
         self.last_backdrop_alpha = 0.0;
         self.controls_visible = true;
         self.controls_last_touch = ctx.input(|i| i.time);
-        self.fill_screen = false;
         self.scrubbing = false;
         self.scrub_target_us = 0;
         self.last_live_scrub_time = 0.0;
@@ -545,9 +519,9 @@ pub fn show_video_player_modal(
             let bg_alpha = (backdrop_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
             paint_solid_quad(ui.painter(), screen, Color32::from_black_alpha(bg_alpha));
 
-            // 2. Zona gestur kanvas video (bukan tombol bilah atas/bawah)
+            // 2. Zona gestur kanvas video (bukan bilah atas & seekbar bawah)
             let top_bar_h = safe_top + 56.0;
-            let bottom_bar_h = safe_bottom + 114.0;
+            let bottom_bar_h = safe_bottom + 66.0;
             let gesture_rect = Rect::from_min_max(
                 pos2(screen.left(), screen.top() + top_bar_h),
                 pos2(
@@ -712,7 +686,7 @@ pub fn show_video_player_modal(
                     Color32::from_rgb(0x94, 0xA3, 0xB8),
                 );
             } else if let Some((tex_id, tex_size)) = active_tex {
-                let (base_rect, base_uv) = compute_video_quad(screen, tex_size, state.fill_screen);
+                let (base_rect, base_uv) = compute_video_quad(screen, tex_size, false);
                 let (draw_rect, draw_uv) = if let Some((ct, from_rect, from_uv, _)) = closing_state
                 {
                     if let Some(origin) = state.origin_rect {
@@ -825,6 +799,7 @@ pub fn show_video_player_modal(
                 if back_resp.clicked() {
                     chrome_consumed_pointer = true;
                     state.begin_close();
+                    ctx.request_repaint();
                 }
 
                 let title_left = back_rect.right() + 6.0;
@@ -849,44 +824,54 @@ pub fn show_video_player_modal(
                     Color32::WHITE,
                 );
 
-                // --- TOMBOL PUTAR / JEDA / ULANG TENGAH ---
-                if !is_audio_only {
-                    let center_btn_rect = Rect::from_center_size(screen.center(), vec2(60.0, 60.0));
-                    let center_resp = ui.interact(
-                        center_btn_rect,
-                        Id::new("simpan_video_center_play"),
-                        Sense::click(),
-                    );
-                    let circle_fill = if center_resp.is_pointer_button_down_on() {
-                        Color32::from_rgba_unmultiplied(28, 34, 46, 220)
-                    } else {
-                        Color32::from_rgba_unmultiplied(14, 18, 26, 178)
-                    };
-                    ui.painter().circle(
-                        center_btn_rect.center(),
-                        29.0,
-                        circle_fill,
-                        Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
-                    );
-                    let icon_rect =
-                        Rect::from_center_size(center_btn_rect.center(), vec2(26.0, 26.0));
-                    if snap.ended {
-                        paint_replay_icon(ui.painter(), icon_rect, Color32::WHITE);
-                    } else if snap.playing {
-                        paint_pause_icon(ui.painter(), icon_rect, Color32::WHITE);
-                    } else {
-                        paint_play_icon(ui.painter(), icon_rect, Color32::WHITE);
+                // --- TOMBOL PUTAR / JEDA / ULANG TUNGGAL DI TENGAH ---
+                // Pada video tampil tepat di tengah layar; pada audio murni di bawah sampul audio.
+                let play_center = if is_audio_only {
+                    let art_dim = (screen.width() * 0.56).clamp(180.0, 240.0);
+                    let art_bottom =
+                        screen.center().y - 36.0 + state.dismiss_drag.y + art_dim * 0.5;
+                    let seek_y = screen.bottom() - safe_bottom - 30.0;
+                    let y = ((art_bottom + 42.0 + seek_y - 32.0) * 0.5)
+                        .clamp(art_bottom + 64.0, seek_y - 56.0);
+                    pos2(screen.center().x, y)
+                } else {
+                    screen.center()
+                };
+                let center_btn_rect = Rect::from_center_size(play_center, vec2(60.0, 60.0));
+                let center_resp = ui.interact(
+                    center_btn_rect,
+                    Id::new("simpan_video_center_play"),
+                    Sense::click(),
+                );
+                let circle_fill = if center_resp.is_pointer_button_down_on() {
+                    Color32::from_rgba_unmultiplied(28, 34, 46, 224)
+                } else {
+                    Color32::from_rgba_unmultiplied(14, 18, 26, 178)
+                };
+                ui.painter().circle(
+                    center_btn_rect.center(),
+                    29.0,
+                    circle_fill,
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
+                );
+                let icon_rect = Rect::from_center_size(center_btn_rect.center(), vec2(26.0, 26.0));
+                if snap.ended {
+                    paint_replay_icon(ui.painter(), icon_rect, Color32::WHITE);
+                } else if snap.playing {
+                    paint_pause_icon(ui.painter(), icon_rect, Color32::WHITE);
+                } else {
+                    paint_play_icon(ui.painter(), icon_rect, Color32::WHITE);
+                }
+                if center_resp.clicked() {
+                    chrome_consumed_pointer = true;
+                    if let Some(ref p) = state.player {
+                        p.toggle_playing();
                     }
-                    if center_resp.clicked() {
-                        chrome_consumed_pointer = true;
-                        if let Some(ref p) = state.player {
-                            p.toggle_playing();
-                        }
-                        state.controls_last_touch = now;
-                    }
+                    state.controls_last_touch = now;
+                    ctx.request_repaint();
                 }
 
-                // --- BILAH BAWAH: Scrim + Seekbar + Baris Aksi Bersih ---
+                // --- BILAH BAWAH RINGKAS: Scrim halus + 1 baris Seekbar ---
                 let bottom_rect = Rect::from_min_max(
                     pos2(screen.left(), screen.bottom() - bottom_bar_h - 18.0),
                     screen.max,
@@ -895,14 +880,13 @@ pub fn show_video_player_modal(
                     ui.painter(),
                     bottom_rect,
                     Color32::from_black_alpha(0),
-                    Color32::from_black_alpha(225),
+                    Color32::from_black_alpha(215),
                 );
 
                 let pad_x = 16.0;
-                let actions_cy = screen.bottom() - safe_bottom - 28.0;
-                let seek_cy = actions_cy - 44.0;
+                let seek_cy = screen.bottom() - safe_bottom - 30.0;
 
-                // Row 1: Waktu kiri + Seekbar + Waktu kanan
+                // Satu baris bersih: Waktu kiri + Seekbar cyan + Waktu kanan
                 let dur_us = snap.duration_us.max(1);
                 let display_pos_us = if state.scrubbing {
                     state.scrub_target_us
@@ -1000,177 +984,6 @@ pub fn show_video_player_modal(
                 let knob_r = if state.scrubbing { 8.0 } else { 6.0 };
                 ui.painter()
                     .circle_filled(pos2(fill_x, seek_cy), knob_r, Color32::WHITE);
-
-                // Row 2: Putar/Jeda di kiri, Kecepatan + Bisu + Ulang + Fit/Fill di kanan (semua >= 44 dp)
-                let play_rect = Rect::from_center_size(
-                    pos2(screen.left() + pad_x + 20.0, actions_cy),
-                    vec2(44.0, 44.0),
-                );
-                let play_resp = ui.interact(
-                    play_rect,
-                    Id::new("simpan_video_bottom_play"),
-                    Sense::click(),
-                );
-                if play_resp.is_pointer_button_down_on() {
-                    ui.painter().circle_filled(
-                        play_rect.center(),
-                        20.0,
-                        Color32::from_white_alpha(28),
-                    );
-                }
-                let p_icon = Rect::from_center_size(play_rect.center(), vec2(22.0, 22.0));
-                if snap.ended {
-                    paint_replay_icon(ui.painter(), p_icon, Color32::WHITE);
-                } else if snap.playing {
-                    paint_pause_icon(ui.painter(), p_icon, Color32::WHITE);
-                } else {
-                    paint_play_icon(ui.painter(), p_icon, Color32::WHITE);
-                }
-                if play_resp.clicked() {
-                    chrome_consumed_pointer = true;
-                    if let Some(ref p) = state.player {
-                        p.toggle_playing();
-                    }
-                    state.controls_last_touch = now;
-                }
-
-                // Kelompok kontrol kanan (disusun dari kanan ke kiri dengan jarak aman 6 dp)
-                let accent = Color32::from_rgb(0x00, 0xC1, 0xCD);
-                let mut right_cursor = screen.right() - pad_x;
-
-                // 1. Fit / Fill (khusus video)
-                if !is_audio_only {
-                    let fit_rect = Rect::from_center_size(
-                        pos2(right_cursor - 22.0, actions_cy),
-                        vec2(44.0, 44.0),
-                    );
-                    right_cursor -= 50.0;
-                    let fit_resp =
-                        ui.interact(fit_rect, Id::new("simpan_video_fit_btn"), Sense::click());
-                    if fit_resp.is_pointer_button_down_on() {
-                        ui.painter().circle_filled(
-                            fit_rect.center(),
-                            20.0,
-                            Color32::from_white_alpha(28),
-                        );
-                    }
-                    paint_fit_fill_icon(
-                        ui.painter(),
-                        Rect::from_center_size(fit_rect.center(), vec2(20.0, 20.0)),
-                        state.fill_screen,
-                        if state.fill_screen {
-                            accent
-                        } else {
-                            Color32::WHITE
-                        },
-                    );
-                    if fit_resp.clicked() {
-                        chrome_consumed_pointer = true;
-                        state.fill_screen = !state.fill_screen;
-                        state.controls_last_touch = now;
-                    }
-                }
-
-                // 2. Ulang otomatis (Loop)
-                let loop_rect =
-                    Rect::from_center_size(pos2(right_cursor - 22.0, actions_cy), vec2(44.0, 44.0));
-                right_cursor -= 50.0;
-                let loop_resp =
-                    ui.interact(loop_rect, Id::new("simpan_video_loop_btn"), Sense::click());
-                if loop_resp.is_pointer_button_down_on() {
-                    ui.painter().circle_filled(
-                        loop_rect.center(),
-                        20.0,
-                        Color32::from_white_alpha(28),
-                    );
-                }
-                paint_loop_icon(
-                    ui.painter(),
-                    Rect::from_center_size(loop_rect.center(), vec2(20.0, 20.0)),
-                    if snap.looping { accent } else { Color32::WHITE },
-                );
-                if loop_resp.clicked() {
-                    chrome_consumed_pointer = true;
-                    if let Some(ref p) = state.player {
-                        p.set_looping(!snap.looping);
-                    }
-                    state.controls_last_touch = now;
-                }
-
-                // 3. Bisu / Suara
-                let mute_rect =
-                    Rect::from_center_size(pos2(right_cursor - 22.0, actions_cy), vec2(44.0, 44.0));
-                right_cursor -= 50.0;
-                let mute_resp =
-                    ui.interact(mute_rect, Id::new("simpan_video_mute_btn"), Sense::click());
-                if mute_resp.is_pointer_button_down_on() {
-                    ui.painter().circle_filled(
-                        mute_rect.center(),
-                        20.0,
-                        Color32::from_white_alpha(28),
-                    );
-                }
-                paint_volume_icon(
-                    ui.painter(),
-                    Rect::from_center_size(mute_rect.center(), vec2(20.0, 20.0)),
-                    snap.muted,
-                    if snap.muted {
-                        Color32::from_rgb(0xFB, 0x71, 0x85)
-                    } else {
-                        Color32::WHITE
-                    },
-                );
-                if mute_resp.clicked() {
-                    chrome_consumed_pointer = true;
-                    if let Some(ref p) = state.player {
-                        p.set_muted(!snap.muted);
-                    }
-                    state.controls_last_touch = now;
-                }
-
-                // 4. Kecepatan (`1,0x` -> `1,25x` -> `1,5x` -> `2,0x` -> `0,5x`)
-                let speed_w = 52.0;
-                let speed_rect = Rect::from_center_size(
-                    pos2(right_cursor - speed_w * 0.5, actions_cy),
-                    vec2(speed_w, 44.0),
-                );
-                let speed_resp = ui.interact(
-                    speed_rect,
-                    Id::new("simpan_video_speed_btn"),
-                    Sense::click(),
-                );
-                let speed_modified = (snap.speed - 1.0).abs() > 0.05;
-                if speed_resp.is_pointer_button_down_on() || speed_modified {
-                    let pill = Rect::from_center_size(speed_rect.center(), vec2(48.0, 28.0));
-                    ui.painter().rect_filled(
-                        pill,
-                        CornerRadius::same(14),
-                        if speed_modified {
-                            Color32::from_rgba_unmultiplied(0x00, 0xC1, 0xCD, 44)
-                        } else {
-                            Color32::from_white_alpha(28)
-                        },
-                    );
-                }
-                ui.painter().text(
-                    speed_rect.center(),
-                    Align2::CENTER_CENTER,
-                    format_speed_label(snap.speed),
-                    FontId::proportional(13.5),
-                    if speed_modified {
-                        accent
-                    } else {
-                        Color32::WHITE
-                    },
-                );
-                if speed_resp.clicked() {
-                    chrome_consumed_pointer = true;
-                    let next = next_playback_speed(snap.speed);
-                    if let Some(ref p) = state.player {
-                        p.set_speed(next);
-                    }
-                    state.controls_last_touch = now;
-                }
             }
 
             // 6. Proses gestur kanvas (ketuk 1x tampil/sembunyi, ketuk 2x +-5 dtk, geser turun tutup)
@@ -1317,89 +1130,6 @@ fn paint_replay_icon(painter: &Painter, rect: Rect, color: Color32) {
     ));
 }
 
-fn paint_volume_icon(painter: &Painter, rect: Rect, muted: bool, color: Color32) {
-    let p = |nx: f32, ny: f32| {
-        pos2(
-            rect.left() + nx * rect.width(),
-            rect.top() + ny * rect.height(),
-        )
-    };
-    // Badan speaker
-    painter.add(Shape::convex_polygon(
-        vec![
-            p(0.12, 0.38),
-            p(0.32, 0.38),
-            p(0.56, 0.18),
-            p(0.56, 0.82),
-            p(0.32, 0.62),
-            p(0.12, 0.62),
-        ],
-        color,
-        Stroke::NONE,
-    ));
-    let stroke = Stroke::new(1.8_f32, color);
-    if muted {
-        painter.line_segment([p(0.68, 0.34), p(0.92, 0.66)], stroke);
-        painter.line_segment([p(0.92, 0.34), p(0.68, 0.66)], stroke);
-    } else {
-        let c = p(0.56, 0.50);
-        for &r_frac in &[0.18_f32, 0.32_f32] {
-            let r = rect.width() * r_frac;
-            let mut pts = Vec::with_capacity(9);
-            for i in 0..=8 {
-                let a = -0.68 + 1.36 * (i as f32 / 8.0);
-                pts.push(pos2(c.x + a.cos() * r, c.y + a.sin() * r));
-            }
-            painter.add(Shape::Path(egui::epaint::PathShape::line(pts, stroke)));
-        }
-    }
-}
-
-fn paint_loop_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let stroke = Stroke::new(1.8_f32, color);
-    let p = |nx: f32, ny: f32| {
-        pos2(
-            rect.left() + nx * rect.width(),
-            rect.top() + ny * rect.height(),
-        )
-    };
-    // Garis atas kiri -> kanan + kepala panah kanan
-    painter.line_segment([p(0.18, 0.34), p(0.78, 0.34)], stroke);
-    painter.line_segment([p(0.18, 0.34), p(0.18, 0.50)], stroke);
-    painter.line_segment([p(0.66, 0.21), p(0.80, 0.34)], stroke);
-    painter.line_segment([p(0.66, 0.47), p(0.80, 0.34)], stroke);
-
-    // Garis bawah kanan -> kiri + kepala panah kiri
-    painter.line_segment([p(0.82, 0.66), p(0.22, 0.66)], stroke);
-    painter.line_segment([p(0.82, 0.66), p(0.82, 0.50)], stroke);
-    painter.line_segment([p(0.34, 0.53), p(0.20, 0.66)], stroke);
-    painter.line_segment([p(0.34, 0.79), p(0.20, 0.66)], stroke);
-}
-
-fn paint_fit_fill_icon(painter: &Painter, rect: Rect, fill_active: bool, color: Color32) {
-    let stroke = Stroke::new(1.8_f32, color);
-    let p = |nx: f32, ny: f32| {
-        pos2(
-            rect.left() + nx * rect.width(),
-            rect.top() + ny * rect.height(),
-        )
-    };
-    // Bingkai layar
-    let box_rect = Rect::from_min_max(p(0.12, 0.20), p(0.88, 0.80));
-    painter.rect_stroke(box_rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
-    if fill_active {
-        // Isi penuh sudut dalam
-        let inner = Rect::from_min_max(p(0.26, 0.34), p(0.74, 0.66));
-        painter.rect_filled(inner, CornerRadius::same(1), color);
-    } else {
-        // Siku sudut mengembang keluar
-        painter.line_segment([p(0.26, 0.34), p(0.38, 0.34)], stroke);
-        painter.line_segment([p(0.26, 0.34), p(0.26, 0.46)], stroke);
-        painter.line_segment([p(0.74, 0.66), p(0.62, 0.66)], stroke);
-        painter.line_segment([p(0.74, 0.66), p(0.74, 0.54)], stroke);
-    }
-}
-
 fn paint_music_note_icon(painter: &Painter, rect: Rect, color: Color32) {
     let stroke = Stroke::new(3.0_f32, color);
     let p = |nx: f32, ny: f32| {
@@ -1412,7 +1142,6 @@ fn paint_music_note_icon(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([p(0.76, 0.64), p(0.76, 0.16)], stroke);
     painter.line_segment([p(0.36, 0.24), p(0.76, 0.16)], Stroke::new(4.2_f32, color));
     let r = rect.width() * 0.11;
-    let _ = TAU;
     painter.circle_filled(p(0.28, 0.74), r, color);
     painter.circle_filled(p(0.68, 0.66), r, color);
 }
@@ -1422,23 +1151,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_media_clock_and_speed_labels_cleanly() {
+    fn formats_media_clock_cleanly() {
         assert_eq!(format_media_clock(0), "00:00");
         assert_eq!(format_media_clock(5_400_000), "00:05");
         assert_eq!(format_media_clock(75_000_000), "01:15");
         assert_eq!(format_media_clock(3_661_000_000), "1:01:01");
-
-        assert_eq!(format_speed_label(1.0), "1,0x");
-        assert_eq!(format_speed_label(1.25), "1,25x");
-        assert_eq!(format_speed_label(1.5), "1,5x");
-        assert_eq!(format_speed_label(2.0), "2,0x");
-        assert_eq!(format_speed_label(0.5), "0,5x");
-
-        assert_eq!(next_playback_speed(1.0), 1.25);
-        assert_eq!(next_playback_speed(1.25), 1.5);
-        assert_eq!(next_playback_speed(1.5), 2.0);
-        assert_eq!(next_playback_speed(2.0), 0.5);
-        assert_eq!(next_playback_speed(0.5), 1.0);
     }
 
     #[test]
