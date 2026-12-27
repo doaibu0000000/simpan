@@ -1891,6 +1891,12 @@ impl SimpanApp {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn dismiss_active_android_overlay(&mut self) -> bool {
         if self.photo_viewer.open {
+            if self.photo_viewer.selectable {
+                self.download_options.apply_viewer_photo_selection(
+                    self.photo_viewer.selected_indexes.clone(),
+                    self.photo_viewer.current_index,
+                );
+            }
             self.photo_viewer.close();
             self.memory_trim_requested = true;
             return true;
@@ -2601,8 +2607,18 @@ impl SimpanApp {
                 title,
                 items,
                 start_index,
+                selected_indexes,
             } => {
-                self.photo_viewer.open_gallery(title, items, start_index);
+                if items.len() > 1 {
+                    self.photo_viewer.open_gallery_selectable(
+                        title,
+                        items,
+                        start_index,
+                        selected_indexes,
+                    );
+                } else {
+                    self.photo_viewer.open_gallery(title, items, start_index);
+                }
             }
             DownloadOptionsAction::LoadFullPlaylist => self.load_playlist_from_modal(),
             DownloadOptionsAction::SelectSingle(choice) => self.enqueue_single_choice(*choice),
@@ -2768,14 +2784,23 @@ impl SimpanApp {
             self.runtime.handle(),
         ) {
             PhotoViewerAction::None => {}
-            PhotoViewerAction::Closed => {
-                self.memory_trim_requested = true;
+            PhotoViewerAction::SelectionChanged {
+                selected_indexes,
+                current_index,
+            } => {
+                self.download_options
+                    .apply_viewer_photo_selection(selected_indexes, current_index);
             }
-            PhotoViewerAction::OpenExternal(path) => {
-                if let Err(msg) = open_downloaded_file(&path) {
-                    self.toasts
-                        .push(ToastTone::Error, "Gagal membuka di Galeri", Some(msg), None);
+            PhotoViewerAction::Closed {
+                selectable,
+                selected_indexes,
+                current_index,
+            } => {
+                if selectable {
+                    self.download_options
+                        .apply_viewer_photo_selection(selected_indexes, current_index);
                 }
+                self.memory_trim_requested = true;
             }
         }
     }

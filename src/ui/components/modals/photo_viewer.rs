@@ -1,13 +1,15 @@
 //! Penampil galeri foto layar penuh bawaan Simpan (murni Rust + `egui`).
 //!
 //! Fitur utama:
-//! - Tampilan layar penuh gelap (`#000000`) bergaya Galeri HP dengan foto HD (`1280 px`).
+//! - Tampilan layar penuh gelap (`#000000`) bergaya Galeri HP dengan foto HD tajam (`1080 px`).
+//! - Preload paralel jendela geser (`-2..=+4`, hingga 7 tekstur HD aktif) agar perpindahan slide
+//!   kiri/kanan terasa instan realtime (0 ms) tanpa jeda layar hitam, lalu seluruh tekstur langsung
+//!   dilepas seketika saat penampil ditutup.
 //! - Membaca langsung berkas lokal (`content://` MediaStore via JNI atau path disk) secara offline
 //!   dengan fallback otomatis ke URL HTTPS Keep-Alive bila belum selesai diunduh.
-//! - Gestur geser kiri/kanan mulus 60 FPS lengkap dengan tombol panah kiri/kanan (`<` / `>`)
-//!   sebagai petunjuk navigasi, counter `1 / N`, indikator titik/bar, serta dukungan keyboard.
-//! - Manajemen memori ketat: maksimal hanya 3 tekstur HD aktif (`prev`, `current`, `next`) dan
-//!   seluruh tekstur langsung dilepas seketika saat penampil ditutup.
+//! - Gestur geser kiri/kanan mulus 60 FPS, tombol panah kiri/kanan (`<` / `>`) sebagai petunjuk
+//!   navigasi, counter `1/N`, indikator titik/bar, serta tombol ceklis `Pilih` / `Dipilih` yang
+//!   tersinkronisasi langsung dengan daftar pilihan unduhan di modal `Opsi Unduhan`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -16,31 +18,43 @@ use std::time::Duration;
 use egui::epaint::RectShape;
 use egui::{
     pos2, vec2, Align2, Area, Color32, ColorImage, Context, CornerRadius, FontId, Id, Key, Order,
-    Painter, Pos2, Rect, Sense, Stroke, TextureFilter, TextureHandle, TextureOptions,
+    Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions,
 };
 
 use crate::core::http::fetch_bytes_blocking;
 use crate::core::models::GalleryPhotoItem;
 #[cfg(target_os = "android")]
 use crate::ui::android_ui::{android_safe_bottom, android_safe_top};
-use crate::ui::icons::paint_refresh_icon;
+use crate::ui::icons::{paint_icon, paint_refresh_icon, IconKind};
 use crate::ui::image_decode::decode_rgba_image;
 use crate::ui::thumbnails::ThumbnailCache;
 
-/// Sisi terpanjang tekstur HD di penampil layar penuh (tajam di layar FHD+ sekaligus hemat RAM).
-const LIGHTBOX_MAX_EDGE: u32 = 1280;
+/// Sisi terpanjang tekstur HD di penampil layar penuh (tepat 1:1 lebar layar FHD+ 1080 px:
+/// tetap sangat tajam sekaligus ~30% lebih cepat didekode dan lebih hemat RAM daripada 1280 px).
+const LIGHTBOX_MAX_EDGE: u32 = 1080;
 /// Batas ukuran berkas gambar HD maksimum yang aman dibaca ke memori (16 MB).
 const LIGHTBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
 const LIGHTBOX_TIMEOUT: Duration = Duration::from_secs(12);
 /// Jarak antar foto saat menggeser kiri/kanan.
 const SLIDE_GUTTER: f32 = 18.0;
+/// Jendela preload slide di sekitar foto aktif (`-2..=+4` = maks 7 tekstur HD siap instan).
+const PRELOAD_BEHIND: usize = 2;
+const PRELOAD_AHEAD: usize = 4;
+const MAX_PARALLEL_HD_LOADS: usize = 6;
 
 /// Aksi keluar dari penampil galeri foto layar penuh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhotoViewerAction {
     None,
-    Closed,
-    OpenExternal(String),
+    Closed {
+        selectable: bool,
+        selected_indexes: HashSet<usize>,
+        current_index: usize,
+    },
+    SelectionChanged {
+        selected_indexes: HashSet<usize>,
+        current_index: usize,
+    },
 }
 
 enum LightboxLoadResult {
@@ -61,6 +75,8 @@ pub struct PhotoViewerState {
     pub title: String,
     pub items: Vec<GalleryPhotoItem>,
     pub current_index: usize,
+    pub selectable: bool,
+    pub selected_indexes: HashSet<usize>,
 
     session_id: u64,
     textures: HashMap<usize, TextureHandle>,
@@ -90,6 +106,8 @@ impl PhotoViewerState {
             title: String::new(),
             items: Vec::new(),
             current_index: 0,
+            selectable: false,
+            selected_indexes: HashSet::new(),
             session_id: 0,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
@@ -104,20 +122,49 @@ impl PhotoViewerState {
         }
     }
 
-    /// Membuka penampil galeri pada indeks awal tertentu dan mereset cache sesi lama.
+    /// Membuka penampil galeri hanya-baca (mis. dari kartu hasil unduhan di beranda).
     pub fn open_gallery(
         &mut self,
         title: String,
         items: Vec<GalleryPhotoItem>,
         start_index: usize,
     ) {
+        self.open_internal(title, items, start_index, false, HashSet::new());
+    }
+
+    /// Membuka penampil galeri dengan mode ceklis aktif (dari modal `Opsi Unduhan`) sehingga
+    /// pengguna bisa melihat gambar layar penuh sambil menandai foto yang ingin diunduh.
+    pub fn open_gallery_selectable(
+        &mut self,
+        title: String,
+        items: Vec<GalleryPhotoItem>,
+        start_index: usize,
+        selected_indexes: HashSet<usize>,
+    ) {
+        self.open_internal(title, items, start_index, true, selected_indexes);
+    }
+
+    fn open_internal(
+        &mut self,
+        title: String,
+        items: Vec<GalleryPhotoItem>,
+        start_index: usize,
+        selectable: bool,
+        selected_indexes: HashSet<usize>,
+    ) {
         if items.is_empty() {
             return;
         }
+        let max_len = items.len();
         self.session_id = self.session_id.wrapping_add(1);
         self.title = title;
-        self.current_index = start_index.min(items.len() - 1);
+        self.current_index = start_index.min(max_len - 1);
         self.items = items;
+        self.selectable = selectable;
+        self.selected_indexes = selected_indexes
+            .into_iter()
+            .filter(|&idx| idx < max_len)
+            .collect();
         self.textures.clear();
         self.in_flight.clear();
         self.failed.clear();
@@ -134,6 +181,8 @@ impl PhotoViewerState {
         self.open = false;
         self.session_id = self.session_id.wrapping_add(1);
         self.items.clear();
+        self.selectable = false;
+        self.selected_indexes.clear();
         self.textures.clear();
         self.textures.shrink_to_fit();
         self.in_flight.clear();
@@ -143,6 +192,17 @@ impl PhotoViewerState {
         self.is_dragging = false;
         self.anim_offset_x = 0.0;
         self.last_frame_time = None;
+    }
+
+    /// Menandai atau melepas ceklis foto yang sedang ditampilkan (khusus mode `selectable`).
+    pub fn toggle_current_selection(&mut self) -> bool {
+        if !self.selectable || self.current_index >= self.items.len() {
+            return false;
+        }
+        if !self.selected_indexes.remove(&self.current_index) {
+            self.selected_indexes.insert(self.current_index);
+        }
+        true
     }
 
     /// Berpindah ke foto sebelumnya dengan animasi geser mulus.
@@ -173,6 +233,32 @@ impl PhotoViewerState {
         true
     }
 
+    fn is_within_cache_window(&self, idx: usize) -> bool {
+        let cur = self.current_index;
+        let min_i = cur.saturating_sub(PRELOAD_BEHIND);
+        let max_i = cur.saturating_add(PRELOAD_AHEAD);
+        idx >= min_i && idx <= max_i
+    }
+
+    /// Urutan prioritas preload slide HD: aktif dulu, lalu +1, -1, +2, +3, -2, +4
+    /// agar menggeser maju/mundur selalu 0 ms tanpa layar hitam.
+    pub fn prioritized_preload_indices(&self) -> Vec<usize> {
+        let total = self.items.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let cur = self.current_index.min(total - 1);
+        let offsets: [isize; 7] = [0, 1, -1, 2, 3, -2, 4];
+        let mut out = Vec::with_capacity(offsets.len());
+        for off in offsets {
+            let target = cur as isize + off;
+            if target >= 0 && (target as usize) < total {
+                out.push(target as usize);
+            }
+        }
+        out
+    }
+
     fn poll_loads(&mut self, ctx: &Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -186,7 +272,7 @@ impl PhotoViewerState {
                     }
                     self.in_flight.remove(&index);
                     self.failed.remove(&index);
-                    if index.abs_diff(self.current_index) <= 1 {
+                    if self.is_within_cache_window(index) {
                         let tex_opts = TextureOptions {
                             mipmap_mode: Some(TextureFilter::Linear),
                             ..TextureOptions::LINEAR
@@ -212,7 +298,9 @@ impl PhotoViewerState {
 
     fn evict_distant_textures(&mut self) {
         let cur = self.current_index;
-        self.textures.retain(|&idx, _| idx.abs_diff(cur) <= 1);
+        let min_i = cur.saturating_sub(PRELOAD_BEHIND);
+        let max_i = cur.saturating_add(PRELOAD_AHEAD);
+        self.textures.retain(|&idx, _| idx >= min_i && idx <= max_i);
     }
 
     fn ensure_neighbor_loads(
@@ -221,16 +309,11 @@ impl PhotoViewerState {
         runtime: &tokio::runtime::Handle,
         ctx: &Context,
     ) {
-        let mut targets = Vec::with_capacity(3);
-        targets.push(self.current_index);
-        if self.current_index + 1 < self.items.len() {
-            targets.push(self.current_index + 1);
-        }
-        if self.current_index > 0 {
-            targets.push(self.current_index - 1);
-        }
-
+        let targets = self.prioritized_preload_indices();
         for idx in targets {
+            if self.in_flight.len() >= MAX_PARALLEL_HD_LOADS {
+                break;
+            }
             if self.textures.contains_key(&idx)
                 || self.in_flight.contains(&idx)
                 || self.failed.contains(&idx)
@@ -348,10 +431,15 @@ pub fn show_photo_viewer_modal(
     let viewport_w = screen.width().max(240.0);
     let stride = viewport_w + SLIDE_GUTTER;
 
-    // Navigasi keyboard (Escape / Panah Kiri / Panah Kanan)
+    // Navigasi keyboard (Escape / Panah Kiri / Panah Kanan / Spasi untuk ceklis)
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let closed = PhotoViewerAction::Closed {
+            selectable: state.selectable,
+            selected_indexes: state.selected_indexes.clone(),
+            current_index: state.current_index,
+        };
         state.close();
-        return PhotoViewerAction::Closed;
+        return closed;
     }
     if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
         state.go_prev(viewport_w);
@@ -491,20 +579,6 @@ pub fn show_photo_viewer_modal(
                                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                             ),
                     ));
-                    // Indikator halus di sudut hanya jika masih upgrade dari thumbnail ke HD
-                    if hd_tex.is_none() && state.in_flight.contains(&idx) {
-                        let angle = (now * 5.0) as f32;
-                        paint_refresh_icon(
-                            &painter,
-                            Rect::from_center_size(
-                                pos2(img_rect.right() - 18.0, img_rect.bottom() - 18.0),
-                                vec2(14.0, 14.0),
-                            ),
-                            Color32::from_rgb(0x00, 0xC1, 0xCD),
-                            angle,
-                        );
-                        ctx.request_repaint();
-                    }
                 } else if state.failed.contains(&idx) {
                     painter.text(
                         slide_bounds.center(),
@@ -525,7 +599,7 @@ pub fn show_photo_viewer_modal(
                 }
             }
 
-            // 2. Bilah atas transparan gelap: tombol kembali (<), penghitung 1/N, dan tombol Galeri
+            // 2. Bilah atas transparan gelap: tombol kembali (<), penghitung 1/N, dan ceklis Pilih (mode pratinjau)
             let top_rect = Rect::from_min_max(
                 stage_rect.min,
                 pos2(stage_rect.right(), stage_rect.top() + top_bar_h),
@@ -555,8 +629,13 @@ pub fn show_photo_viewer_modal(
             }
             paint_chevron_icon(&painter, back_rect.center(), 10.0, true, Color32::WHITE);
             if back_resp.clicked() {
+                let closed = PhotoViewerAction::Closed {
+                    selectable: state.selectable,
+                    selected_indexes: state.selected_indexes.clone(),
+                    current_index: state.current_index,
+                };
                 state.close();
-                action = PhotoViewerAction::Closed;
+                action = closed;
                 return;
             }
 
@@ -567,17 +646,8 @@ pub fn show_photo_viewer_modal(
             } else {
                 "Foto".to_string()
             };
-            let current_local_path = state
-                .items
-                .get(state.current_index)
-                .and_then(|item| item.local_path.clone())
-                .filter(|p| !p.trim().is_empty());
 
-            let right_reserved = if current_local_path.is_some() {
-                92.0
-            } else {
-                20.0
-            };
+            let right_reserved = if state.selectable { 116.0 } else { 20.0 };
             let title_clip = Rect::from_min_max(
                 pos2(back_rect.right() + 6.0, top_rect.top() + safe_top),
                 pos2(
@@ -593,37 +663,89 @@ pub fn show_photo_viewer_modal(
                 Color32::from_rgb(0xF3, 0xF4, 0xF6),
             );
 
-            // Tombol ringkas "Galeri" di pojok kanan atas untuk membuka berkas lokal di Galeri HP
-            if let Some(local_path) = current_local_path {
-                let gal_hit = Rect::from_center_size(
-                    pos2(stage_rect.right() - 48.0, bar_center_y),
-                    vec2(72.0, 44.0),
+            // Tombol ceklis "Pilih" / "Dipilih" (hanya saat dibuka dari modal Opsi Unduhan)
+            if state.selectable {
+                let is_checked = state.selected_indexes.contains(&state.current_index);
+                let pill_label = if is_checked { "Dipilih" } else { "Pilih" };
+                let pill_w = if is_checked { 92.0 } else { 82.0 };
+                let check_hit = Rect::from_center_size(
+                    pos2(stage_rect.right() - pill_w * 0.5 - 14.0, bar_center_y),
+                    vec2(pill_w + 8.0, 44.0),
                 );
-                let gal_resp = ui.interact(
-                    gal_hit,
-                    Id::new("simpan_photo_viewer_external"),
+                let check_resp = ui.interact(
+                    check_hit,
+                    Id::new("simpan_photo_viewer_select_toggle"),
                     Sense::click(),
                 );
-                let gal_pill = Rect::from_center_size(gal_hit.center(), vec2(66.0, 32.0));
-                let gal_fill = if gal_resp.is_pointer_button_down_on() {
-                    Color32::from_rgb(0x32, 0x39, 0x48)
+                let pill_rect = Rect::from_center_size(check_hit.center(), vec2(pill_w, 34.0));
+                let (pill_fill, fg_col) = if is_checked {
+                    let bg = if check_resp.is_pointer_button_down_on() {
+                        Color32::from_rgb(0x00, 0xA5, 0xB0)
+                    } else {
+                        Color32::from_rgb(0x00, 0xC1, 0xCD)
+                    };
+                    (bg, Color32::from_rgb(0x06, 0x13, 0x17))
                 } else {
-                    Color32::from_rgba_unmultiplied(37, 42, 53, 215)
+                    let bg = if check_resp.is_pointer_button_down_on() {
+                        Color32::from_rgb(0x32, 0x39, 0x48)
+                    } else {
+                        Color32::from_rgba_unmultiplied(37, 42, 53, 225)
+                    };
+                    (bg, Color32::from_rgb(0xF3, 0xF4, 0xF6))
                 };
-                painter.rect_filled(gal_pill, CornerRadius::same(16), gal_fill);
-                painter.text(
-                    gal_pill.center(),
-                    Align2::CENTER_CENTER,
-                    "Galeri",
-                    FontId::proportional(13.0),
-                    Color32::from_rgb(0xF3, 0xF4, 0xF6),
+                painter.rect_filled(pill_rect, CornerRadius::same(17), pill_fill);
+                if !is_checked {
+                    painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(17),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 50)),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                // Ikon kotak centang di sisi kiri pil
+                let box_rect = Rect::from_center_size(
+                    pos2(pill_rect.left() + 17.0, pill_rect.center().y),
+                    vec2(16.0, 16.0),
                 );
-                if gal_resp.clicked() {
-                    action = PhotoViewerAction::OpenExternal(local_path);
+                if is_checked {
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.4_f32, fg_col),
+                        StrokeKind::Inside,
+                    );
+                    paint_icon(
+                        &painter,
+                        Rect::from_center_size(box_rect.center(), vec2(11.0, 11.0)),
+                        IconKind::Check,
+                        fg_col,
+                    );
+                } else {
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.5_f32, Color32::from_rgb(0xA1, 0xAB, 0xB8)),
+                        StrokeKind::Inside,
+                    );
+                }
+                painter.text(
+                    pos2(box_rect.right() + 7.0, pill_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    pill_label,
+                    FontId::proportional(13.0),
+                    fg_col,
+                );
+
+                if check_resp.clicked() && state.toggle_current_selection() {
+                    action = PhotoViewerAction::SelectionChanged {
+                        selected_indexes: state.selected_indexes.clone(),
+                        current_index: state.current_index,
+                    };
                 }
             }
 
-            // 3. Tombol panah kiri & kanan sebagai petunjuk navigasi antar gambar (44x44 dp)
+            // 3. Tombol panah kiri & kanan sebagai petunjuk navigasi antar gambar (48x48 dp)
             if total > 1 {
                 let nav_y = stage_rect.center().y;
                 if state.current_index > 0 {
@@ -671,7 +793,7 @@ pub fn show_photo_viewer_modal(
                 }
             }
 
-            // 4. Bilah indikator bawah (titik halaman atau bar posisi slide di atas navigasi sistem)
+            // 4. Bilah indikator bawah (titik halaman atau bar posisi + jumlah foto dipilih)
             let bottom_rect = Rect::from_min_max(
                 pos2(stage_rect.left(), stage_rect.bottom() - bottom_bar_h),
                 stage_rect.max,
@@ -683,7 +805,23 @@ pub fn show_photo_viewer_modal(
             );
 
             let indicator_y = stage_rect.bottom() - safe_bottom - 24.0;
+            let selected_count = state.selected_indexes.len();
+
             if total > 1 && total <= 12 {
+                let dots_y = if state.selectable && selected_count > 0 {
+                    indicator_y + 6.0
+                } else {
+                    indicator_y
+                };
+                if state.selectable && selected_count > 0 {
+                    painter.text(
+                        pos2(stage_rect.center().x, indicator_y - 12.0),
+                        Align2::CENTER_CENTER,
+                        format!("{selected_count} foto dipilih"),
+                        FontId::proportional(12.5),
+                        Color32::from_rgb(0x22, 0xD3, 0xEE),
+                    );
+                }
                 let gap = 7.0_f32;
                 let active_w = 18.0_f32;
                 let dot_w = 6.0_f32;
@@ -691,10 +829,13 @@ pub fn show_photo_viewer_modal(
                 let mut x = stage_rect.center().x - total_w * 0.5;
                 for idx in 0..total {
                     let is_cur = idx == state.current_index;
+                    let is_sel = state.selectable && state.selected_indexes.contains(&idx);
                     let w = if is_cur { active_w } else { dot_w };
-                    let r = Rect::from_min_size(pos2(x, indicator_y - 3.0), vec2(w, 6.0));
+                    let r = Rect::from_min_size(pos2(x, dots_y - 3.0), vec2(w, 6.0));
                     let col = if is_cur {
                         Color32::from_rgb(0x00, 0xC1, 0xCD)
+                    } else if is_sel {
+                        Color32::from_rgba_unmultiplied(0, 193, 205, 175)
                     } else {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 115)
                     };
@@ -719,10 +860,18 @@ pub fn show_photo_viewer_modal(
                     CornerRadius::same(2),
                     Color32::from_rgb(0x00, 0xC1, 0xCD),
                 );
+                let caption = if state.selectable && selected_count > 0 {
+                    format!(
+                        "Slide {} dari {total} · {selected_count} dipilih",
+                        state.current_index + 1
+                    )
+                } else {
+                    format!("Slide {} dari {total}", state.current_index + 1)
+                };
                 painter.text(
                     pos2(stage_rect.center().x, indicator_y - 10.0),
                     Align2::CENTER_CENTER,
-                    format!("Slide {} dari {total}", state.current_index + 1),
+                    caption,
                     FontId::proportional(12.5),
                     Color32::from_rgb(0xD1, 0xD5, 0xDB),
                 );
@@ -822,6 +971,38 @@ mod tests {
         assert!(!viewer.open);
         assert!(viewer.items.is_empty());
         assert!(viewer.textures.is_empty());
+    }
+
+    #[test]
+    fn selectable_viewer_toggles_favorites_and_prioritizes_wide_preload_window() {
+        let mut viewer = PhotoViewerState::new();
+        viewer.open_gallery_selectable(
+            "Album 10 Slide".to_string(),
+            sample_items(10),
+            2,
+            HashSet::from([0]),
+        );
+        assert!(viewer.selectable);
+        assert_eq!(viewer.current_index, 2);
+        // Prioritas preload mencakup 7 slide: 2, 3, 1, 4, 5, 0, 6
+        assert_eq!(
+            viewer.prioritized_preload_indices(),
+            vec![2, 3, 1, 4, 5, 0, 6]
+        );
+
+        // Ceklis slide 2 (indeks 2), pindah ke slide 5, ceklis slide 5
+        assert!(viewer.toggle_current_selection());
+        assert!(viewer.selected_indexes.contains(&2));
+        viewer.go_next(360.0);
+        viewer.go_next(360.0);
+        viewer.go_next(360.0);
+        assert_eq!(viewer.current_index, 5);
+        assert!(viewer.toggle_current_selection());
+        assert_eq!(viewer.selected_indexes, HashSet::from([0, 2, 5]));
+
+        // Lepas ceklis slide 5
+        assert!(viewer.toggle_current_selection());
+        assert_eq!(viewer.selected_indexes, HashSet::from([0, 2]));
     }
 
     #[test]

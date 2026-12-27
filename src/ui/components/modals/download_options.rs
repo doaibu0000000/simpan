@@ -69,6 +69,7 @@ pub enum DownloadOptionsAction {
         title: String,
         items: Vec<GalleryPhotoItem>,
         start_index: usize,
+        selected_indexes: HashSet<usize>,
     },
     LoadFullPlaylist,
     SelectSingle(Box<SingleFormatChoice>),
@@ -405,6 +406,29 @@ impl DownloadOptionsState {
             self.selected = Some(SelectedOptionKey::Video(anchor));
         } else {
             self.selected_photo_indexes = (0..total).collect();
+            self.selected = Some(SelectedOptionKey::Video(anchor));
+        }
+    }
+
+    /// Menyinkronkan foto-foto yang diceklis di penampil layar penuh langsung ke daftar
+    /// pilihan modal `Opsi Unduhan` beserta slide terakhir yang dilihat pengguna.
+    pub fn apply_viewer_photo_selection(&mut self, selected: HashSet<usize>, preview_idx: usize) {
+        if !self.is_multi_photo_mode() {
+            return;
+        }
+        let total = self.catalog.videos.len();
+        self.preview_photo_index = Some(preview_idx.min(total - 1));
+        self.selected_photo_indexes = selected.into_iter().filter(|&i| i < total).collect();
+        if self.selected_photo_indexes.is_empty() {
+            if matches!(self.selected, Some(SelectedOptionKey::Video(_))) {
+                self.selected = None;
+            }
+        } else {
+            let anchor = if self.selected_photo_indexes.contains(&preview_idx) {
+                preview_idx
+            } else {
+                *self.selected_photo_indexes.iter().min().unwrap_or(&0)
+            };
             self.selected = Some(SelectedOptionKey::Video(anchor));
         }
     }
@@ -921,6 +945,11 @@ pub fn show_download_options_modal(
                                     title: preview_title,
                                     items,
                                     start_index,
+                                    selected_indexes: if state.is_multi_photo_mode() {
+                                        state.selected_photo_indexes.clone()
+                                    } else {
+                                        HashSet::from([0])
+                                    },
                                 };
                             }
                         }
@@ -3729,5 +3758,13 @@ mod tests {
         let reset = state.build_selected_photo_choices();
         assert_eq!(reset.len(), 1);
         assert_eq!(reset[0].format_display.as_deref(), Some("Foto 3/4"));
+
+        // Sinkronisasi ceklis dari penampil galeri layar penuh (slide 2 & 4 dipilih)
+        state.apply_viewer_photo_selection(HashSet::from([1, 3]), 3);
+        let synced = state.build_selected_photo_choices();
+        assert_eq!(synced.len(), 2);
+        assert_eq!(synced[0].format_display.as_deref(), Some("Foto 2/4"));
+        assert_eq!(synced[1].format_display.as_deref(), Some("Foto 4/4"));
+        assert_eq!(state.preview_photo_index, Some(3));
     }
 }
