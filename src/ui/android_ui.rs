@@ -24,9 +24,7 @@ use egui::{
 use flate2::read::ZlibDecoder;
 
 use crate::core::engine::audio::is_audio_preset;
-use crate::core::formatters::{
-    format_bytes, format_duration, format_eta, format_percent, format_speed,
-};
+use crate::core::formatters::{format_bytes, format_duration, format_percent, format_speed};
 use crate::core::models::{
     DownloadQualityPreset, DownloadStatus, DownloadTask, MediaKind, Platform,
 };
@@ -2282,42 +2280,111 @@ fn show_android_download_card(
     Frame::NONE
         .fill(colors.card_bg)
         .stroke(Stroke::new(1.0_f32, colors.card_border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin {
-            left: 10,
-            right: 10,
-            top: 10,
-            bottom: 6,
-        })
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             let card_w = ui.available_width();
             ui.set_width(card_w);
-            ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 1. Baris informasi utama (Thumbnail adaptif + Judul, URL, Pil, Status)
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+            let loaded_tex = task
+                .thumbnail_url
+                .as_deref()
+                .and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()))
+                .map(|h| (h.id(), h.size()));
+            let prefer_portrait = task.request.platform == Platform::TikTok || is_photo_task;
+            let (base_thumb_w, base_thumb_h) =
+                adaptive_thumbnail_size(loaded_tex.map(|(_, sz)| sz), prefer_portrait, true);
+            let is_landscape_thumb = loaded_tex.map_or(!prefer_portrait, |(_, [w, h])| {
+                (w.max(1) as f32 / h.max(1) as f32) >= 1.22
+            });
 
-                let loaded_tex = task
-                    .thumbnail_url
-                    .as_deref()
-                    .and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()))
-                    .map(|h| (h.id(), h.size()));
-                let (thumb_w, thumb_h) = adaptive_thumbnail_size(
-                    loaded_tex.map(|(_, sz)| sz),
-                    task.request.platform == Platform::TikTok || is_photo_task,
-                    true,
+            // Hitung tinggi teks judul lebih dulu agar thumbnail potret memanjang presisi
+            // dari puncak judul hingga dasar baris aksi tanpa menyisakan ruang kosong mati.
+            let preliminary_info_w = (card_w - base_thumb_w - 12.0).max(120.0);
+            let title = task
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&task.request.url);
+
+            let mut title_job = LayoutJob::default();
+            title_job.wrap.max_width = preliminary_info_w;
+            title_job.wrap.max_rows = 2;
+            title_job.wrap.overflow_character = Some('…');
+            title_job.append(
+                title,
+                0.0,
+                TextFormat {
+                    font_id: FontId::proportional(14.0),
+                    color: colors.text_primary,
+                    ..Default::default()
+                },
+            );
+            let title_galley = ui.painter().layout_job(title_job);
+            let title_h = title_galley.size().y;
+
+            let progress_h = if show_progress { 8.0 } else { 0.0 };
+            let right_needed_h = title_h + 3.0 + 16.0 + 5.0 + 22.0 + 6.0 + 44.0 + progress_h;
+            let (thumb_w, thumb_h) = if !is_landscape_thumb {
+                let target_h = right_needed_h.clamp(112.0, 132.0).round();
+                let aspect =
+                    loaded_tex.map_or(0.64, |(_, [w, h])| w.max(1) as f32 / h.max(1) as f32);
+                let target_w = (target_h * aspect).clamp(66.0, 92.0).round();
+                (target_w, target_h)
+            } else {
+                (base_thumb_w, base_thumb_h)
+            };
+            let row_h = right_needed_h.max(thumb_h);
+            let info_w = (card_w - thumb_w - 12.0).max(120.0);
+
+            // Re-layout judul jika lebar kolom info berubah dari estimasi awal
+            let title_galley = if (info_w - preliminary_info_w).abs() > 1.0 {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = info_w;
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                job.append(
+                    title,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(14.0),
+                        color: colors.text_primary,
+                        ..Default::default()
+                    },
                 );
+                ui.painter().layout_job(job)
+            } else {
+                title_galley
+            };
+            let title_h = title_galley.size().y;
 
-                let (thumb_rect, thumb_resp) =
-                    ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::click());
+            let size_lbl = format_bytes(
+                task.progress
+                    .as_ref()
+                    .and_then(|p| p.total_bytes.or(Some(p.downloaded_bytes)))
+                    .filter(|&b| b > 0),
+            );
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                // Kolom kiri: Thumbnail memanjang penuh (potret) atau terpusat rapi (lanskap 16:9)
+                let (thumb_slot, thumb_resp) =
+                    ui.allocate_exact_size(vec2(thumb_w, row_h), Sense::click());
+                let thumb_rect = if is_landscape_thumb && thumb_h < row_h {
+                    Rect::from_center_size(thumb_slot.center(), vec2(thumb_w, thumb_h))
+                } else {
+                    Rect::from_min_size(thumb_slot.min, vec2(thumb_w, thumb_h.min(row_h)))
+                };
+
                 ui.painter()
-                    .rect_filled(thumb_rect, CornerRadius::same(8), colors.badge_bg);
+                    .rect_filled(thumb_rect, CornerRadius::same(10), colors.badge_bg);
 
                 if let Some((tex_id, tex_size)) = loaded_tex {
-                    let uv = cover_uv_rect(tex_size, thumb_w, thumb_h);
+                    let uv = cover_uv_rect(tex_size, thumb_rect.width(), thumb_rect.height());
                     ui.painter().add(egui::Shape::Rect(
-                        RectShape::filled(thumb_rect, CornerRadius::same(8), Color32::WHITE)
+                        RectShape::filled(thumb_rect, CornerRadius::same(10), Color32::WHITE)
                             .with_texture(tex_id, uv),
                     ));
                 } else {
@@ -2337,6 +2404,12 @@ fn show_android_download_card(
                         colors.text_secondary,
                     );
                 }
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
+                    StrokeKind::Inside,
+                );
 
                 // Pil durasi pojok kanan bawah thumbnail (hanya untuk video/audio berdurasi nyata,
                 // bukan untuk foto `.jpg` agar tidak muncul lencana `00:00` palsu)
@@ -2351,8 +2424,8 @@ fn show_android_download_card(
                             FontId::proportional(10.5),
                             Color32::WHITE,
                         );
-                        let min_bw = if thumb_w < 60.0 { 34.0 } else { 38.0 };
-                        let max_bw = (thumb_w - 6.0).max(min_bw);
+                        let min_bw = if thumb_w < 70.0 { 34.0 } else { 38.0 };
+                        let max_bw = (thumb_rect.width() - 6.0).max(min_bw);
                         let bw = (dur_galley.size().x + 8.0).clamp(min_bw, max_bw);
                         let bh = 18.0;
                         let bx = (thumb_rect.right() - bw - 4.0).max(thumb_rect.left() + 3.0);
@@ -2384,36 +2457,13 @@ fn show_android_download_card(
                     }
                 }
 
-                // Kolom info kanan
-                let info_w = (card_w - thumb_w - 10.0).max(120.0);
-                let title = task
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&task.request.url);
-
-                let mut title_job = LayoutJob::default();
-                title_job.wrap.max_width = info_w;
-                title_job.wrap.max_rows = 2;
-                title_job.wrap.overflow_character = Some('…');
-                title_job.append(
-                    title,
-                    0.0,
-                    TextFormat {
-                        font_id: FontId::proportional(14.0),
-                        color: colors.text_primary,
-                        ..Default::default()
-                    },
-                );
-                let title_galley = ui.painter().layout_job(title_job);
-                let title_h = title_galley.size().y;
-
+                // Kolom info kanan: Judul, URL, Metadata + Ukuran, lalu baris Status & Aksi di dasar
                 ui.allocate_ui_with_layout(
-                    vec2(info_w, 0.0),
+                    vec2(info_w, row_h),
                     Layout::top_down(Align::LEFT),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.set_min_height(row_h);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         let (trect, _) =
                             ui.allocate_exact_size(vec2(info_w, title_h), Sense::hover());
@@ -2425,6 +2475,7 @@ fn show_android_download_card(
                             colors.text_primary,
                         );
 
+                        ui.add_space(3.0);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&task.request.url)
@@ -2434,9 +2485,10 @@ fn show_android_download_card(
                             .truncate(),
                         );
 
+                        ui.add_space(5.0);
                         let (ext_lbl, fmt_lbl) = derive_android_badges(task);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
 
                             Frame::NONE
                                 .fill(colors.badge_bg)
@@ -2466,96 +2518,203 @@ fn show_android_download_card(
                                     });
                             }
 
-                            match task.status {
-                                DownloadStatus::Completed => {
-                                    ui.label(
-                                        RichText::new("Selesai")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(colors.success),
-                                    );
-                                }
-                                DownloadStatus::Failed => {
-                                    let err =
-                                        task.error_message.as_deref().unwrap_or("Unduhan gagal");
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(err)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(colors.danger),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                                DownloadStatus::Cancelled => {
-                                    ui.label(
-                                        RichText::new("Dibatalkan")
+                            if let Some(ref sz) = size_lbl {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("· {sz}"))
                                             .size(12.0)
                                             .color(colors.text_secondary),
-                                    );
-                                }
-                                DownloadStatus::Queued => {
-                                    ui.label(
-                                        RichText::new("Menunggu...")
-                                            .size(12.0)
-                                            .color(colors.text_secondary),
-                                    );
-                                }
-                                DownloadStatus::Inspecting => {
-                                    ui.label(
-                                        RichText::new("Menyiapkan...")
-                                            .size(12.0)
-                                            .color(colors.text_secondary),
-                                    );
-                                }
-                                DownloadStatus::Muxing => {
-                                    let lbl = match postprocessor {
-                                        Some(pp) => format!("Menggabungkan ({pp})..."),
-                                        None => "Menggabungkan audio & video...".to_string(),
-                                    };
-                                    ui.label(
-                                        RichText::new(lbl)
-                                            .size(12.0)
-                                            .strong()
-                                            .color(colors.accent_text),
-                                    );
-                                }
-                                DownloadStatus::Downloading => {
-                                    if is_connecting {
-                                        ui.label(
-                                            RichText::new("Menghubungkan...")
-                                                .size(12.0)
-                                                .strong()
-                                                .color(colors.accent_text),
-                                        );
-                                    } else {
-                                        let spd = format_speed(
-                                            task.progress
-                                                .as_ref()
-                                                .and_then(|p| p.speed_bytes_per_sec),
-                                        );
-                                        let eta = format_eta(
-                                            task.progress.as_ref().and_then(|p| p.eta_seconds),
-                                        );
-                                        let mut parts = vec![format_percent(Some(percent))];
-                                        if let Some(s) = spd {
-                                            parts.push(s);
-                                        }
-                                        if let Some(e) = eta {
-                                            parts.push(format!("ETA {e}"));
-                                        }
-                                        ui.label(
-                                            RichText::new(parts.join(" · "))
-                                                .size(12.0)
-                                                .color(colors.text_secondary),
-                                        );
-                                    }
-                                }
+                                    )
+                                    .truncate(),
+                                );
                             }
                         });
 
+                        // Dorong baris status + aksi rata dasar sejajar penuh dengan thumbnail kiri
+                        let reserved_bottom = 44.0 + progress_h;
+                        let used_top = title_h + 3.0 + 16.0 + 5.0 + 22.0;
+                        let flex_gap = (row_h - used_top - reserved_bottom).max(4.0);
+                        ui.add_space(flex_gap);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(info_w, 44.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+
+                                // Hapus / Batalkan (44x44 dp)
+                                let trash_tip = if is_terminal {
+                                    "Hapus dari daftar"
+                                } else {
+                                    "Batalkan unduhan"
+                                };
+                                if android_tinted_action_button(
+                                    ui,
+                                    IconKind::Trash,
+                                    colors.danger,
+                                    colors.danger_soft,
+                                    trash_tip,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    action = if is_terminal {
+                                        DownloadRowAction::Remove(task.id.clone())
+                                    } else {
+                                        DownloadRowAction::Cancel(task.id.clone())
+                                    };
+                                }
+
+                                // Putar / Selesai / Lanjutkan / Spinner aktif (44x44 dp)
+                                if is_completed {
+                                    let can_open = task.output_path.is_some();
+                                    if android_tinted_action_button(
+                                        ui,
+                                        IconKind::CheckCircle,
+                                        colors.success,
+                                        colors.success_soft,
+                                        if can_open {
+                                            "Selesai · Ketuk untuk memutar"
+                                        } else {
+                                            "Selesai diunduh"
+                                        },
+                                        can_open,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(path) = task.output_path.as_ref() {
+                                            action = DownloadRowAction::OpenFile(path.clone());
+                                        }
+                                    }
+                                } else if is_failed || is_cancelled {
+                                    if android_tinted_action_button(
+                                        ui,
+                                        IconKind::Play,
+                                        colors.text_primary,
+                                        colors.circle_bg,
+                                        "Coba unduh ulang",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        action = DownloadRowAction::Retry(task.id.clone());
+                                    }
+                                } else {
+                                    let (spin_rect, _) =
+                                        ui.allocate_exact_size(vec2(40.0, 44.0), Sense::hover());
+                                    let angle = (ui.ctx().input(|i| i.time) * 4.5) as f32;
+                                    paint_refresh_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            spin_rect.center(),
+                                            vec2(17.0, 17.0),
+                                        ),
+                                        colors.accent_text,
+                                        angle,
+                                    );
+                                    ui.ctx().request_repaint();
+                                }
+
+                                // Status sejajar kiri di baris aksi bawah (terpotong rapi tanpa tabrakan)
+                                let status_w = ui.available_width().max(48.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(status_w, 44.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| match task.status {
+                                        DownloadStatus::Completed => {
+                                            ui.label(
+                                                RichText::new("Selesai")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(colors.success),
+                                            );
+                                        }
+                                        DownloadStatus::Failed => {
+                                            let err = task
+                                                .error_message
+                                                .as_deref()
+                                                .unwrap_or("Unduhan gagal");
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(colors.danger),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                        DownloadStatus::Cancelled => {
+                                            ui.label(
+                                                RichText::new("Dibatalkan")
+                                                    .size(12.0)
+                                                    .color(colors.text_secondary),
+                                            );
+                                        }
+                                        DownloadStatus::Queued => {
+                                            ui.label(
+                                                RichText::new("Menunggu...")
+                                                    .size(12.0)
+                                                    .color(colors.text_secondary),
+                                            );
+                                        }
+                                        DownloadStatus::Inspecting => {
+                                            ui.label(
+                                                RichText::new("Menyiapkan...")
+                                                    .size(12.0)
+                                                    .color(colors.text_secondary),
+                                            );
+                                        }
+                                        DownloadStatus::Muxing => {
+                                            let lbl = match postprocessor {
+                                                Some(pp) => format!("Menggabungkan ({pp})..."),
+                                                None => "Menggabungkan...".to_string(),
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(lbl)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(colors.accent_text),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                        DownloadStatus::Downloading => {
+                                            if is_connecting {
+                                                ui.label(
+                                                    RichText::new("Menghubungkan...")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(colors.accent_text),
+                                                );
+                                            } else {
+                                                let spd = format_speed(
+                                                    task.progress
+                                                        .as_ref()
+                                                        .and_then(|p| p.speed_bytes_per_sec),
+                                                );
+                                                let mut parts = vec![format_percent(Some(percent))];
+                                                if let Some(s) = spd {
+                                                    parts.push(s);
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(parts.join(" · "))
+                                                            .size(12.0)
+                                                            .color(colors.text_secondary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
                         if show_progress {
+                            ui.add_space(4.0);
                             let (track_rect, _) =
                                 ui.allocate_exact_size(vec2(info_w, 4.0), Sense::hover());
                             ui.painter().rect_filled(
@@ -2595,105 +2754,6 @@ fn show_android_download_card(
                     },
                 );
             });
-
-            // 2. Garis pemisah tipis + Bilah tombol aksi ringkas TINGGI TETAP 44 dp
-            let (div_rect, _) = ui.allocate_exact_size(vec2(card_w, 1.0), Sense::hover());
-            ui.painter()
-                .rect_filled(div_rect, CornerRadius::ZERO, colors.card_divider);
-
-            ui.allocate_ui_with_layout(
-                vec2(card_w, 44.0),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    // Hapus / Batalkan (44x44 dp)
-                    let trash_tip = if is_terminal {
-                        "Hapus dari daftar"
-                    } else {
-                        "Batalkan unduhan"
-                    };
-                    if android_tinted_action_button(
-                        ui,
-                        IconKind::Trash,
-                        colors.danger,
-                        colors.danger_soft,
-                        trash_tip,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = if is_terminal {
-                            DownloadRowAction::Remove(task.id.clone())
-                        } else {
-                            DownloadRowAction::Cancel(task.id.clone())
-                        };
-                    }
-
-                    // Putar / Selesai / Lanjutkan / Spinner aktif (44x44 dp)
-                    if is_completed {
-                        let can_open = task.output_path.is_some();
-                        if android_tinted_action_button(
-                            ui,
-                            IconKind::CheckCircle,
-                            colors.success,
-                            colors.success_soft,
-                            if can_open {
-                                "Selesai · Ketuk untuk memutar"
-                            } else {
-                                "Selesai diunduh"
-                            },
-                            can_open,
-                        )
-                        .clicked()
-                        {
-                            if let Some(path) = task.output_path.as_ref() {
-                                action = DownloadRowAction::OpenFile(path.clone());
-                            }
-                        }
-                    } else if is_failed || is_cancelled {
-                        if android_tinted_action_button(
-                            ui,
-                            IconKind::Play,
-                            colors.text_primary,
-                            colors.circle_bg,
-                            "Coba unduh ulang",
-                            true,
-                        )
-                        .clicked()
-                        {
-                            action = DownloadRowAction::Retry(task.id.clone());
-                        }
-                    } else {
-                        let (spin_rect, _) =
-                            ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                        let angle = (ui.ctx().input(|i| i.time) * 4.5) as f32;
-                        paint_refresh_icon(
-                            ui.painter(),
-                            Rect::from_center_size(spin_rect.center(), vec2(18.0, 18.0)),
-                            colors.accent_text,
-                            angle,
-                        );
-                        ui.ctx().request_repaint();
-                    }
-
-                    // Tampilkan ukuran berkas unduhan di sisi kiri baris aksi (jika tersedia)
-                    if let Some(size_lbl) = format_bytes(
-                        task.progress
-                            .as_ref()
-                            .and_then(|p| p.total_bytes.or(Some(p.downloaded_bytes)))
-                            .filter(|&b| b > 0),
-                    ) {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(size_lbl)
-                                    .size(12.0)
-                                    .color(colors.text_secondary),
-                            );
-                        });
-                    }
-                },
-            );
         });
 
     action

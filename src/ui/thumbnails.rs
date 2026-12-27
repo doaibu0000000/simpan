@@ -34,9 +34,9 @@ pub fn adaptive_thumbnail_size(
     let Some([w, h]) = tex_size else {
         return match (preferred_portrait, is_card) {
             (true, false) => (62.0, 92.0),
-            (true, true) => (58.0, 84.0),
+            (true, true) => (74.0, 118.0),
             (false, false) => (104.0, 58.0),
-            (false, true) => (104.0, 60.0),
+            (false, true) => (116.0, 66.0),
         };
     };
 
@@ -46,14 +46,14 @@ pub fn adaptive_thumbnail_size(
 
     if is_card {
         if aspect >= 1.22 {
-            (104.0, 60.0)
+            (116.0, 66.0)
         } else if aspect >= 0.82 {
-            let side_w = 68.0_f32;
-            let side_h = (side_w / aspect).clamp(60.0, 80.0).round();
+            let side_w = 92.0_f32;
+            let side_h = (side_w / aspect).clamp(84.0, 112.0).round();
             (side_w, side_h)
         } else {
-            let box_h = 84.0_f32;
-            let box_w = (box_h * aspect).clamp(50.0, 68.0).round();
+            let box_h = 118.0_f32;
+            let box_w = (box_h * aspect).clamp(66.0, 90.0).round();
             (box_w, box_h)
         }
     } else if aspect >= 1.22 {
@@ -317,9 +317,14 @@ mod tests {
         );
         assert_eq!(
             adaptive_thumbnail_size(Some([1080, 1920]), true, true),
-            (50.0, 84.0)
+            (66.0, 118.0)
+        );
+        assert_eq!(
+            adaptive_thumbnail_size(Some([1280, 720]), false, true),
+            (116.0, 66.0)
         );
         assert_eq!(adaptive_thumbnail_size(None, true, false), (62.0, 92.0));
+        assert_eq!(adaptive_thumbnail_size(None, true, true), (74.0, 118.0));
     }
 
     #[test]
