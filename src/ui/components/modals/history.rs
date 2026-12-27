@@ -338,8 +338,17 @@ fn show_history_flyout_row(
                 .with_texture(handle.id(), uv),
         ));
     } else {
+        let is_photo_entry = entry.output_path.as_deref().is_some_and(|p| {
+            let lower = p.to_ascii_lowercase();
+            lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".png")
+                || lower.ends_with(".webp")
+        });
         let fallback = if is_audio_preset(&entry.preset) {
             IconKind::Music
+        } else if is_photo_entry {
+            IconKind::Photo
         } else {
             IconKind::Film
         };

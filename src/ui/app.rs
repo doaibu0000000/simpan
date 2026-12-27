@@ -2092,13 +2092,14 @@ impl SimpanApp {
         }
         self.android_ui_state.trim_idle_buffers();
         release_idle_download_pools();
-        let browsing_media = self.download_options.open || self.photo_viewer.open;
+        let browsing_media =
+            self.download_options.open || self.photo_viewer.open || self.history_modal.open;
         if !browsing_media && self.url_text.trim().is_empty() {
             release_idle_youtube_pools();
             release_idle_social_pools();
         }
-        // Jangan pernah menghapus RAW_IMAGE_CACHE saat modal Opsi Unduhan atau penampil
-        // foto sedang terbuka agar klik foto langsung tampil HD jernih pada frame pertama.
+        // Jangan pernah menghapus RAW_IMAGE_CACHE saat modal Opsi Unduhan, penampil foto,
+        // atau Riwayat sedang terbuka agar thumbnail tidak berkedip/muat ulang berulang kali.
         if !browsing_media {
             self.photo_viewer.clear_prewarm();
             release_idle_thumbnail_pool();
@@ -2148,6 +2149,30 @@ impl SimpanApp {
                                 keep.insert(url.trim().to_string());
                             }
                         }
+                    }
+                }
+                if let Some(pl) = self.download_options.playlist.as_ref() {
+                    if let Some(url) = pl
+                        .entries
+                        .iter()
+                        .find_map(|entry| entry.thumbnail_url.as_deref())
+                    {
+                        keep.insert(url.trim().to_string());
+                    }
+                }
+            }
+            if self.photo_viewer.open {
+                for item in &self.photo_viewer.items {
+                    if let Some(url) = item.remote_url.as_deref() {
+                        keep.insert(url.trim().to_string());
+                    }
+                }
+            }
+            if self.history_modal.open {
+                let history_data = self.history_store.query(None);
+                for entry in &history_data.entries {
+                    if let Some(url) = entry.thumbnail_url.as_deref() {
+                        keep.insert(url.trim().to_string());
                     }
                 }
             }
