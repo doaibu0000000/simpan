@@ -59,6 +59,9 @@ use crate::ui::components::modals::platforms::{show_platforms_modal, PlatformsAc
 use crate::ui::components::modals::settings::{
     show_settings_modal, SettingsAction, SettingsModalState,
 };
+use crate::ui::components::modals::video_player::{
+    show_video_player_modal, VideoPlayerAction, VideoPlayerState,
+};
 use crate::ui::components::save_bar::{show_save_bar, SaveBarAction};
 use crate::ui::components::status_pills::{
     show_status_pills, PrefetchBadgeState, StatusPillAction, StatusPillsProps,
@@ -248,6 +251,7 @@ pub struct SimpanApp {
     // State modal & toast
     download_options: DownloadOptionsState,
     photo_viewer: PhotoViewerState,
+    video_player: VideoPlayerState,
     history_modal: HistoryModalState,
     toolbar_rect: Option<egui::Rect>,
     history_button_rect: Option<egui::Rect>,
@@ -341,6 +345,7 @@ impl SimpanApp {
             android_ui_state: crate::ui::android_ui::AndroidVisualState::default(),
             download_options: DownloadOptionsState::default(),
             photo_viewer: PhotoViewerState::default(),
+            video_player: VideoPlayerState::default(),
             history_modal: HistoryModalState::default(),
             toolbar_rect: None,
             history_button_rect: None,
@@ -1473,6 +1478,8 @@ impl SimpanApp {
         // Jangan pernah membaca clipboard saat modal/Bottom Sheet terbuka agar tidak mengganggu
         // (dan mencegah notifikasi privasi sistem Android muncul di atas pilihan kualitas).
         let any_modal_open = self.download_options.open
+            || self.photo_viewer.open
+            || self.video_player.open
             || self.history_modal.open
             || self.batch_modal.open
             || self.platforms_open
@@ -1858,6 +1865,8 @@ impl SimpanApp {
 
     fn handle_global_shortcuts(&mut self) {
         let any_modal_open = self.download_options.open
+            || self.photo_viewer.open
+            || self.video_player.open
             || self.history_modal.open
             || self.batch_modal.open
             || self.platforms_open
@@ -1904,6 +1913,7 @@ impl SimpanApp {
         self.pending_inspect_url = None;
         self.pending_playlist_url = None;
         self.prefetch_debounce_candidate = None;
+        self.video_player.close_immediately();
         let _ = self.queue.cancel_all_active();
     }
 }
@@ -1925,6 +1935,13 @@ impl SimpanApp {
     /// Menutup satu lapisan menu atau Bottom Sheet aktif teratas saat tombol Back Android ditekan.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn dismiss_active_android_overlay(&mut self) -> bool {
+        if self.video_player.open {
+            if !self.video_player.is_closing() {
+                self.video_player.begin_close();
+                self.ctx.request_repaint();
+            }
+            return true;
+        }
         if self.photo_viewer.open {
             if !self.photo_viewer.is_closing() {
                 if self.photo_viewer.selectable {
@@ -1982,11 +1999,20 @@ impl SimpanApp {
         self.inspect_url_and_open_options(trimmed);
     }
 
+    /// Menjeda pemutar video bawaan saat aplikasi masuk latar belakang Android (`suspended`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn pause_active_video_playback(&mut self) {
+        if self.video_player.open {
+            self.video_player.pause_playback();
+        }
+    }
+
     /// Menunjukkan apakah masih ada unduhan/inspeksi/pemasangan aktif yang sedang berjalan.
     pub fn has_active_work(&self) -> bool {
         self.is_inspecting
             || self.is_updating_ytdlp
             || self.is_auto_installing_deps
+            || self.video_player.open
             || self.tasks.iter().any(|t| !is_terminal_status(t.status))
     }
 
@@ -2592,6 +2618,24 @@ impl SimpanApp {
                         .push(ToastTone::Error, "Gagal membuka berkas", Some(msg), None);
                 }
             }
+            DownloadRowAction::OpenVideo {
+                title,
+                path,
+                thumbnail_url,
+                duration_seconds,
+                is_audio_only,
+                origin_rect,
+            } => {
+                self.video_player.open_media(
+                    title,
+                    path,
+                    thumbnail_url,
+                    duration_seconds,
+                    is_audio_only,
+                    origin_rect,
+                    ctx,
+                );
+            }
             DownloadRowAction::OpenGallery {
                 title,
                 items,
@@ -2869,6 +2913,26 @@ impl SimpanApp {
                         .apply_viewer_photo_selection(selected_indexes, current_index);
                 }
                 self.memory_trim_requested = true;
+            }
+        }
+
+        // 7. Pemutar video & audio layar penuh bawaan (lapisan teratas, tanpa popup OS)
+        match show_video_player_modal(
+            ctx,
+            &mut self.video_player,
+            &mut self.thumbnails,
+            self.settings.proxy_url.as_deref(),
+            self.runtime.handle(),
+        ) {
+            VideoPlayerAction::None => {}
+            VideoPlayerAction::Closed => {
+                self.memory_trim_requested = true;
+            }
+            VideoPlayerAction::OpenExternalFallback(path) => {
+                if let Err(msg) = open_downloaded_file(&path) {
+                    self.toasts
+                        .push(ToastTone::Error, "Gagal membuka berkas", Some(msg), None);
+                }
             }
         }
     }

@@ -8,3 +8,4 @@ pub mod history;
 pub mod photo_viewer;
 pub mod platforms;
 pub mod settings;
+pub mod video_player;

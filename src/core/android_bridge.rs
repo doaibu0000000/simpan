@@ -67,11 +67,12 @@ mod imp {
     use std::ffi::c_void;
     use std::fs::{self, File};
     use std::io;
-    use std::os::fd::FromRawFd;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::{FromRawFd, IntoRawFd};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    use jni::objects::{GlobalRef, JObject, JString, JValue};
+    use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
     use jni::{JNIEnv, JavaVM};
 
     use super::{extract_first_http_url, mime_type_for_extension, AndroidWindowInsets};
@@ -1181,6 +1182,437 @@ mod imp {
             .unwrap_or(false);
         clear_exc(&mut env);
         moved
+    }
+
+    /// Membuka berkas media (`content://` MediaStore atau path lokal) menjadi file descriptor
+    /// baca-saja `(raw_fd, offset, length)` untuk `AMediaExtractor_setDataSourceFd`.
+    pub fn android_open_readonly_fd(uri_or_path: &str) -> Result<(i32, i64, i64), String> {
+        let trimmed = uri_or_path.trim();
+        if trimmed.is_empty() {
+            return Err("Path media kosong.".to_string());
+        }
+
+        if !trimmed.starts_with("content://") {
+            let file = File::open(trimmed)
+                .map_err(|e| format!("Berkas media lokal tidak ditemukan: {e}"))?;
+            let len = file
+                .metadata()
+                .map(|m| m.len() as i64)
+                .map_err(|e| format!("Gagal membaca ukuran berkas media: {e}"))?;
+            if len <= 0 {
+                return Err("Berkas media kosong.".to_string());
+            }
+            return Ok((file.into_raw_fd(), 0, len));
+        }
+
+        let rt = ANDROID_RUNTIME
+            .get()
+            .ok_or_else(|| "Runtime Android belum siap.".to_string())?;
+        let mut env = rt
+            .vm
+            .attach_current_thread()
+            .map_err(|e| format!("JNI attach gagal: {e}"))?;
+
+        let resolver = env
+            .call_method(
+                rt.activity.as_obj(),
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("getContentResolver gagal: {e}")
+            })?;
+        if resolver.is_null() {
+            return Err("ContentResolver kosong.".to_string());
+        }
+
+        let j_uri_str = env.new_string(trimmed).map_err(|e| format!("JNI: {e}"))?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&j_uri_str)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("Uri.parse gagal: {e}")
+            })?;
+        if uri.is_null() {
+            return Err("URI media tidak valid.".to_string());
+        }
+
+        let mode = env.new_string("r").map_err(|e| format!("JNI: {e}"))?;
+        let pfd = env
+            .call_method(
+                &resolver,
+                "openFileDescriptor",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+                &[JValue::Object(&uri), JValue::Object(&mode)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("Berkas media tidak dapat dibuka atau sudah dipindahkan: {e}")
+            })?;
+        if pfd.is_null() {
+            clear_exc(&mut env);
+            return Err("Berkas media tidak tersedia di penyimpanan.".to_string());
+        }
+
+        let stat_size = env
+            .call_method(&pfd, "getStatSize", "()J", &[])
+            .and_then(|v| v.j())
+            .unwrap_or(-1);
+        clear_exc(&mut env);
+
+        let raw_fd = env
+            .call_method(&pfd, "detachFd", "()I", &[])
+            .and_then(|v| v.i())
+            .map_err(|e| {
+                clear_exc(&mut env);
+                format!("detachFd gagal: {e}")
+            })?;
+        clear_exc(&mut env);
+
+        let final_len = if stat_size > 0 {
+            stat_size
+        } else {
+            let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(raw_fd) });
+            borrowed.metadata().map(|m| m.len() as i64).unwrap_or(0)
+        };
+        if final_len <= 0 {
+            unsafe {
+                let _ = File::from_raw_fd(raw_fd);
+            }
+            return Err("Ukuran berkas media tidak valid.".to_string());
+        }
+        Ok((raw_fd, 0, final_len))
+    }
+
+    /// Pembungkus JNI super ringan untuk `android.media.AudioTrack` (API 28+) guna pemutaran
+    /// audio PCM 16-bit native dengan pengaturan kecepatan `PlaybackParams` tanpa distorsi nada.
+    pub struct AndroidAudioTrack {
+        track: GlobalRef,
+        byte_buf: GlobalRef,
+        byte_buf_cap: usize,
+    }
+
+    impl AndroidAudioTrack {
+        pub fn new(sample_rate: u32, channels: u16) -> Result<Self, String> {
+            let rt = ANDROID_RUNTIME
+                .get()
+                .ok_or_else(|| "Runtime Android belum siap.".to_string())?;
+            let mut env = rt
+                .vm
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach gagal: {e}"))?;
+
+            let sr = sample_rate.clamp(8000, 192000) as i32;
+            let ch_mask: i32 = if channels <= 1 { 4 } else { 12 }; // CHANNEL_OUT_MONO / STEREO
+            let encoding_pcm_16: i32 = 2; // ENCODING_PCM_16BIT
+
+            let min_buf = env
+                .call_static_method(
+                    "android/media/AudioTrack",
+                    "getMinBufferSize",
+                    "(III)I",
+                    &[
+                        JValue::Int(sr),
+                        JValue::Int(ch_mask),
+                        JValue::Int(encoding_pcm_16),
+                    ],
+                )
+                .and_then(|v| v.i())
+                .unwrap_or(8192)
+                .max(4096);
+            clear_exc(&mut env);
+            let buf_bytes = (min_buf * 3).max(16_384);
+
+            // AudioAttributes: USAGE_MEDIA (1) + CONTENT_TYPE_MOVIE (3)
+            let attr_builder = env
+                .new_object("android/media/AudioAttributes$Builder", "()V", &[])
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioAttributes.Builder gagal: {e}")
+                })?;
+            let _ = env.call_method(
+                &attr_builder,
+                "setUsage",
+                "(I)Landroid/media/AudioAttributes$Builder;",
+                &[JValue::Int(1)],
+            );
+            let _ = env.call_method(
+                &attr_builder,
+                "setContentType",
+                "(I)Landroid/media/AudioAttributes$Builder;",
+                &[JValue::Int(3)],
+            );
+            let attrs = env
+                .call_method(
+                    &attr_builder,
+                    "build",
+                    "()Landroid/media/AudioAttributes;",
+                    &[],
+                )
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioAttributes.build gagal: {e}")
+                })?;
+
+            // AudioFormat
+            let fmt_builder = env
+                .new_object("android/media/AudioFormat$Builder", "()V", &[])
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioFormat.Builder gagal: {e}")
+                })?;
+            let _ = env.call_method(
+                &fmt_builder,
+                "setEncoding",
+                "(I)Landroid/media/AudioFormat$Builder;",
+                &[JValue::Int(encoding_pcm_16)],
+            );
+            let _ = env.call_method(
+                &fmt_builder,
+                "setSampleRate",
+                "(I)Landroid/media/AudioFormat$Builder;",
+                &[JValue::Int(sr)],
+            );
+            let _ = env.call_method(
+                &fmt_builder,
+                "setChannelMask",
+                "(I)Landroid/media/AudioFormat$Builder;",
+                &[JValue::Int(ch_mask)],
+            );
+            let audio_fmt = env
+                .call_method(&fmt_builder, "build", "()Landroid/media/AudioFormat;", &[])
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioFormat.build gagal: {e}")
+                })?;
+
+            // AudioTrack.Builder (MODE_STREAM = 1)
+            let tr_builder = env
+                .new_object("android/media/AudioTrack$Builder", "()V", &[])
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioTrack.Builder gagal: {e}")
+                })?;
+            let _ = env.call_method(
+                &tr_builder,
+                "setAudioAttributes",
+                "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;",
+                &[JValue::Object(&attrs)],
+            );
+            let _ = env.call_method(
+                &tr_builder,
+                "setAudioFormat",
+                "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;",
+                &[JValue::Object(&audio_fmt)],
+            );
+            let _ = env.call_method(
+                &tr_builder,
+                "setBufferSizeInBytes",
+                "(I)Landroid/media/AudioTrack$Builder;",
+                &[JValue::Int(buf_bytes)],
+            );
+            let _ = env.call_method(
+                &tr_builder,
+                "setTransferMode",
+                "(I)Landroid/media/AudioTrack$Builder;",
+                &[JValue::Int(1)],
+            );
+            let track_obj = env
+                .call_method(&tr_builder, "build", "()Landroid/media/AudioTrack;", &[])
+                .and_then(|v| v.l())
+                .map_err(|e| {
+                    clear_exc(&mut env);
+                    format!("AudioTrack.build gagal: {e}")
+                })?;
+            if track_obj.is_null() {
+                clear_exc(&mut env);
+                return Err("AudioTrack null.".to_string());
+            }
+
+            let track = env
+                .new_global_ref(&track_obj)
+                .map_err(|e| format!("GlobalRef AudioTrack gagal: {e}"))?;
+            let byte_buf_cap = 16_384usize;
+            let jarr = env
+                .new_byte_array(byte_buf_cap as i32)
+                .map_err(|e| format!("new_byte_array AudioTrack gagal: {e}"))?;
+            let byte_buf = env
+                .new_global_ref(&jarr)
+                .map_err(|e| format!("GlobalRef byte_buf gagal: {e}"))?;
+            clear_exc(&mut env);
+
+            Ok(Self {
+                track,
+                byte_buf,
+                byte_buf_cap,
+            })
+        }
+
+        pub fn play(&self) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.track.as_obj(), "play", "()V", &[]);
+            clear_exc(&mut env);
+        }
+
+        pub fn pause(&self) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.track.as_obj(), "pause", "()V", &[]);
+            clear_exc(&mut env);
+        }
+
+        pub fn flush(&self) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.track.as_obj(), "flush", "()V", &[]);
+            clear_exc(&mut env);
+        }
+
+        pub fn set_volume(&self, gain: f32) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(
+                self.track.as_obj(),
+                "setVolume",
+                "(F)I",
+                &[JValue::Float(gain.clamp(0.0, 1.0))],
+            );
+            clear_exc(&mut env);
+        }
+
+        pub fn set_speed(&self, speed: f32) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let Ok(params) = env.new_object("android/media/PlaybackParams", "()V", &[]) else {
+                clear_exc(&mut env);
+                return;
+            };
+            let _ = env.call_method(
+                &params,
+                "setSpeed",
+                "(F)Landroid/media/PlaybackParams;",
+                &[JValue::Float(speed.clamp(0.5, 2.0))],
+            );
+            let _ = env.call_method(
+                &params,
+                "setPitch",
+                "(F)Landroid/media/PlaybackParams;",
+                &[JValue::Float(1.0)],
+            );
+            let _ = env.call_method(
+                self.track.as_obj(),
+                "setPlaybackParams",
+                "(Landroid/media/PlaybackParams;)V",
+                &[JValue::Object(&params)],
+            );
+            clear_exc(&mut env);
+        }
+
+        pub fn playback_head_frames(&self) -> u32 {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return 0;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return 0;
+            };
+            let pos = env
+                .call_method(self.track.as_obj(), "getPlaybackHeadPosition", "()I", &[])
+                .and_then(|v| v.i())
+                .unwrap_or(0);
+            clear_exc(&mut env);
+            pos as u32
+        }
+
+        pub fn write_pcm16(&self, pcm_bytes: &[u8]) -> i32 {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return -1;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return -1;
+            };
+            let mut total_written = 0i32;
+            let jarr: &JByteArray<'_> = self.byte_buf.as_obj().into();
+            for chunk in pcm_bytes.chunks(self.byte_buf_cap) {
+                let i8_slice =
+                    unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<i8>(), chunk.len()) };
+                if env.set_byte_array_region(jarr, 0, i8_slice).is_err() {
+                    clear_exc(&mut env);
+                    break;
+                }
+                let written = env
+                    .call_method(
+                        self.track.as_obj(),
+                        "write",
+                        "([BIII)I",
+                        &[
+                            JValue::Object(self.byte_buf.as_obj()),
+                            JValue::Int(0),
+                            JValue::Int(chunk.len() as i32),
+                            JValue::Int(0), // WRITE_BLOCKING
+                        ],
+                    )
+                    .and_then(|v| v.i())
+                    .unwrap_or(-1);
+                clear_exc(&mut env);
+                if written <= 0 {
+                    break;
+                }
+                total_written += written;
+            }
+            total_written
+        }
+    }
+
+    impl Drop for AndroidAudioTrack {
+        fn drop(&mut self) {
+            let Some(rt) = ANDROID_RUNTIME.get() else {
+                return;
+            };
+            let Ok(mut env) = rt.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.track.as_obj(), "pause", "()V", &[]);
+            clear_exc(&mut env);
+            let _ = env.call_method(self.track.as_obj(), "flush", "()V", &[]);
+            clear_exc(&mut env);
+            let _ = env.call_method(self.track.as_obj(), "stop", "()V", &[]);
+            clear_exc(&mut env);
+            let _ = env.call_method(self.track.as_obj(), "release", "()V", &[]);
+            clear_exc(&mut env);
+        }
     }
 }
 

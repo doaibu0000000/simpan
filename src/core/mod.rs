@@ -13,6 +13,7 @@
 //! - [`storage`]: Penyimpanan atomik JSON lokal untuk `settings.json` dan `history.json`.
 
 pub mod android_bridge;
+pub mod android_media_player;
 pub mod dependencies;
 pub mod diagnostics;
 pub mod engine;

@@ -2430,6 +2430,17 @@ fn show_android_download_card(
                 }
 
                 let is_gallery_photo_card = is_photo_task || !task.gallery_items.is_empty();
+                let is_subtitle_card = task.request.preset == DownloadQualityPreset::SubtitleOnly
+                    || task.file_ext.as_deref().is_some_and(|e| {
+                        matches!(e.trim().to_ascii_lowercase().as_str(), "srt" | "vtt")
+                    });
+                let is_audio_card = is_audio_preset(&task.request.preset)
+                    || task.file_ext.as_deref().is_some_and(|e| {
+                        matches!(
+                            e.trim().to_ascii_lowercase().as_str(),
+                            "mp3" | "m4a" | "ogg" | "opus"
+                        )
+                    });
                 let make_gallery_action = || {
                     let mut items = task.gallery_items.clone();
                     if items.is_empty()
@@ -2447,6 +2458,20 @@ fn show_android_download_card(
                         origin_rect: Some(thumb_rect),
                     })
                 };
+                let make_video_or_file_action = |path: &str| {
+                    if is_subtitle_card {
+                        DownloadRowAction::OpenFile(path.to_string())
+                    } else {
+                        DownloadRowAction::OpenVideo {
+                            title: title.to_string(),
+                            path: path.to_string(),
+                            thumbnail_url: task.thumbnail_url.clone(),
+                            duration_seconds: task.duration_seconds,
+                            is_audio_only: is_audio_card,
+                            origin_rect: Some(thumb_rect),
+                        }
+                    }
+                };
 
                 if thumb_resp.clicked() {
                     if is_gallery_photo_card {
@@ -2455,7 +2480,7 @@ fn show_android_download_card(
                         }
                     } else if is_completed {
                         if let Some(path) = task.output_path.as_ref() {
-                            action = DownloadRowAction::OpenFile(path.clone());
+                            action = make_video_or_file_action(path);
                         }
                     }
                 }
@@ -2593,7 +2618,7 @@ fn show_android_download_card(
                                                 action = open_gal;
                                             }
                                         } else if let Some(path) = task.output_path.as_ref() {
-                                            action = DownloadRowAction::OpenFile(path.clone());
+                                            action = make_video_or_file_action(path);
                                         }
                                     }
                                 } else if is_failed || is_cancelled {

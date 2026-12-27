@@ -31,6 +31,14 @@ pub enum DownloadRowAction {
     ExtractAgain(String),
     Remove(String),
     OpenFile(String),
+    OpenVideo {
+        title: String,
+        path: String,
+        thumbnail_url: Option<String>,
+        duration_seconds: Option<u64>,
+        is_audio_only: bool,
+        origin_rect: Option<egui::Rect>,
+    },
     OpenGallery {
         title: String,
         items: Vec<GalleryPhotoItem>,

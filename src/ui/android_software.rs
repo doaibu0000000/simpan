@@ -866,6 +866,7 @@ impl ApplicationHandler<UserEvent> for AndroidSoftwareHost {
         self.last_prim_digests.clear();
         self.renderer.release_framebuffer();
         if let Some(app) = self.app.as_mut() {
+            app.pause_active_video_playback();
             let _ = app.compact_idle_caches();
         }
     }
