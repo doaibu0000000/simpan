@@ -192,6 +192,73 @@ pub async fn run_download_with_binary(
     run_download_with_binary_cancellable(task_id, binary, options, sink, None).await
 }
 
+/// Pembungkus `DownloadEventSink` yang menjamin persentase progres dan jumlah byte terunduh
+/// selalu bergerak maju (monotonik) sepanjang satu eksekusi unduhan, termasuk saat
+/// `yt-dlp` berpindah dari stream video ke audio, estimasi ukuran fragmen berfluktuasi,
+/// atau terjadi fallback dari mesin paralel ke `yt-dlp`.
+struct MonotonicProgressSink<'a> {
+    inner: &'a dyn DownloadEventSink,
+    state: std::sync::Mutex<MonotonicProgressState>,
+}
+
+#[derive(Default)]
+struct MonotonicProgressState {
+    peak_percent: f64,
+    peak_downloaded: u64,
+    last_total_bytes: Option<u64>,
+}
+
+impl<'a> MonotonicProgressSink<'a> {
+    fn new(inner: &'a dyn DownloadEventSink) -> Self {
+        Self {
+            inner,
+            state: std::sync::Mutex::new(MonotonicProgressState::default()),
+        }
+    }
+}
+
+impl DownloadEventSink for MonotonicProgressSink<'_> {
+    fn on_progress(&self, mut progress: DownloadProgress) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let clamped = if progress.percent.is_finite() {
+                progress.percent.clamp(0.0, 100.0)
+            } else {
+                st.peak_percent
+            };
+
+            if clamped < st.peak_percent {
+                // Jangan pernah memundurkan bar progres atau mengganti total ukuran dengan
+                // stream sekunder yang jauh lebih kecil (mis. transisi video -> audio yt-dlp).
+                progress.percent = st.peak_percent;
+                progress.downloaded_bytes = progress.downloaded_bytes.max(st.peak_downloaded);
+                if st.last_total_bytes.is_some() {
+                    progress.total_bytes = st.last_total_bytes;
+                }
+            } else {
+                st.peak_percent = clamped;
+                progress.percent = clamped;
+                st.peak_downloaded = st.peak_downloaded.max(progress.downloaded_bytes);
+                progress.downloaded_bytes = st.peak_downloaded;
+                if let Some(tot) = progress.total_bytes.filter(|&b| b > 0) {
+                    st.last_total_bytes = Some(tot);
+                } else if st.last_total_bytes.is_some() {
+                    progress.total_bytes = st.last_total_bytes;
+                }
+            }
+        }
+        self.inner.on_progress(progress);
+    }
+
+    fn on_status(&self, event: DownloadStatusEvent) {
+        self.inner.on_status(event);
+    }
+
+    fn on_album_saved(&self, task_id: &str, paths: Vec<String>) {
+        self.inner.on_album_saved(task_id, paths);
+    }
+}
+
 /// Menjalankan proses unduhan `yt-dlp` secara async dengan dukungan pembatalan bersih
 /// melalui `CancelToken` (menghentikan child process `yt-dlp` dan memancarkan
 /// `DownloadStatus::Cancelled`).
@@ -202,6 +269,8 @@ pub async fn run_download_with_binary_cancellable(
     sink: &dyn DownloadEventSink,
     mut cancel_token: Option<CancelToken>,
 ) -> Result<DownloadExecutionOutcome, EngineError> {
+    let monotonic_sink = MonotonicProgressSink::new(sink);
+    let sink: &dyn DownloadEventSink = &monotonic_sink;
     if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Ok(cancelled_outcome(task_id, sink));
     }
@@ -1098,5 +1167,59 @@ mod tests {
         .expect("should return promoted path");
         assert!(out3.ends_with("KAKAK ANGKAT [wrgdbAxqA9k] (2).mp4"));
         assert_eq!(fs::read(&out3).unwrap(), b"third-copy");
+    }
+
+    #[tokio::test]
+    async fn run_download_keeps_progress_monotonic_when_estimates_fluctuate_or_streams_switch() {
+        let dir = TempDirGuard::new("monotonic_progress");
+        let lines_file = dir.path.join("stdout_fluctuate.txt");
+        // Simulasikan total_bytes_estimate HLS melonjak naik (membuat persentase mentah turun)
+        // lalu transisi stream video (100%) -> stream audio (mulai dari 10%)
+        fs::write(
+            &lines_file,
+            concat!(
+                "SIMPAN_PROGRESS|downloading|300|NA|800|100|5\n",
+                "SIMPAN_PROGRESS|downloading|320|NA|1000|100|6\n",
+                "SIMPAN_PROGRESS|downloading|500|NA|1000|120|4\n",
+                "SIMPAN_PROGRESS|finished|1000|1000|NA|150|0\n",
+                "SIMPAN_PROGRESS|downloading|10|100|NA|50|2\n",
+                "SIMPAN_PROGRESS|finished|100|100|NA|100|0\n",
+                "SIMPAN_POSTPROCESS|started|Merger\n",
+                "SIMPAN_FILEPATH|C:\\Downloads\\Monotonic.mp4\n"
+            ),
+        )
+        .expect("write monotonic fixture");
+
+        let lines_path_str = lines_file.to_string_lossy().into_owned();
+        let mock_bin = write_mock_script(
+            &dir.path,
+            "mock-ytdlp-monotonic",
+            &format!("cat '{lines_path_str}'"),
+            &format!("type \"{lines_path_str}\""),
+        );
+
+        let sink = RecordingSink::default();
+        let outcome = run_download_with_binary("dl-mono-1", &mock_bin, &sample_options(), &sink)
+            .await
+            .expect("download should succeed");
+        assert_eq!(outcome.status, DownloadStatus::Completed);
+
+        let events = sink.progress_events.lock().unwrap();
+        assert!(events.len() >= 5);
+        for window in events.windows(2) {
+            assert!(
+                window[1].percent + 1e-6 >= window[0].percent,
+                "progres tidak boleh mundur: {:.2}% -> {:.2}%",
+                window[0].percent,
+                window[1].percent
+            );
+            assert!(
+                window[1].downloaded_bytes >= window[0].downloaded_bytes,
+                "byte terunduh tidak boleh mundur: {} -> {}",
+                window[0].downloaded_bytes,
+                window[1].downloaded_bytes
+            );
+        }
+        assert!((events.last().unwrap().percent - 100.0).abs() < 0.01);
     }
 }

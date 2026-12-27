@@ -1710,8 +1710,20 @@ impl SimpanApp {
                         }
                     }
                 }
-                AppEvent::DownloadProgress(progress) => {
+                AppEvent::DownloadProgress(mut progress) => {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == progress.task_id) {
+                        if let Some(prev) = task.progress.as_ref() {
+                            if task.status == DownloadStatus::Downloading
+                                && progress.percent < prev.percent
+                            {
+                                progress.percent = prev.percent;
+                                progress.downloaded_bytes =
+                                    progress.downloaded_bytes.max(prev.downloaded_bytes);
+                                if prev.total_bytes.is_some() {
+                                    progress.total_bytes = prev.total_bytes;
+                                }
+                            }
+                        }
                         task.progress = Some(progress);
                     }
                 }

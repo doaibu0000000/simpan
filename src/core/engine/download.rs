@@ -371,10 +371,24 @@ pub fn build_download_args(options: &DownloadCommandOptions) -> Result<Vec<Strin
             "--concurrent-fragments".to_string(),
             "8".to_string(),
             "--http-chunk-size".to_string(),
-            "10M".to_string(),
+            "8M".to_string(),
             "--buffer-size".to_string(),
             "16K".to_string(),
         ]);
+
+        // Untuk YouTube, lewati manifest HLS (m3u8) yang berukuran estimasi fluktuatif dan lambat
+        // agar fallback `yt-dlp` selalu mengunduh stream HTTPS DASH berukuran pasti (bebas progres mundur).
+        let is_custom_hls_format = matches!(
+            &options.preset,
+            DownloadQualityPreset::Custom(spec)
+                if spec
+                    .split(['+', '/'])
+                    .any(|id| matches!(id.trim(), "229" | "230" | "231" | "232" | "233" | "234" | "269" | "270" | "602" | "603" | "604" | "605" | "606" | "609" | "614" | "616"))
+        );
+        if parsed_url.platform == Platform::YouTube && !is_custom_hls_format {
+            args.push("--extractor-args".to_string());
+            args.push("youtube:skip=hls".to_string());
+        }
     }
 
     if let Some(items_spec) = validated_playlist_items {
@@ -1120,5 +1134,32 @@ mod tests {
             build_download_args(&bad_proxy),
             Err(EngineError::InvalidOrUnsupportedUrl { .. })
         ));
+    }
+
+    #[test]
+    fn build_download_args_skips_youtube_hls_by_default_unless_custom_hls_selected() {
+        let yt_best = build_download_args(&base_options(DownloadQualityPreset::Best)).unwrap();
+        assert!(yt_best.contains(&"--extractor-args".to_string()));
+        assert!(yt_best.contains(&"youtube:skip=hls".to_string()));
+
+        // Format kustom DASH tetap melewati HLS
+        let yt_dash = build_download_args(&base_options(DownloadQualityPreset::Custom(
+            "137+140".into(),
+        )))
+        .unwrap();
+        assert!(yt_dash.contains(&"youtube:skip=hls".to_string()));
+
+        // Format kustom HLS eksplisit tidak boleh memblokir HLS
+        let yt_hls = build_download_args(&base_options(DownloadQualityPreset::Custom(
+            "616+251".into(),
+        )))
+        .unwrap();
+        assert!(!yt_hls.contains(&"youtube:skip=hls".to_string()));
+
+        // Platform non-YouTube tidak menambahkan argumen youtube:skip=hls
+        let mut tt_opts = base_options(DownloadQualityPreset::Best);
+        tt_opts.url = "https://www.tiktok.com/@creator/video/7345678901234567890".to_string();
+        let tt_args = build_download_args(&tt_opts).unwrap();
+        assert!(!tt_args.contains(&"youtube:skip=hls".to_string()));
     }
 }

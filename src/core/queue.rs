@@ -10,7 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::core::dependencies::{cached_binary_in_path, find_binary_in_path, YT_DLP_BINARY};
 use crate::core::engine::download::{build_download_args, DownloadCommandOptions};
 use crate::core::engine::fast_download::{
-    prewarm_cdn_connections, FastDownloadMode, FastDownloadPlan,
+    has_active_fast_downloads, prewarm_cdn_connections, FastDownloadMode, FastDownloadPlan,
 };
 use crate::core::engine::formats::{normalize_media_info, resolve_fast_plan_from_formats};
 use crate::core::engine::runner::{
@@ -415,25 +415,29 @@ fn trigger_next_queued_prefetch(state: Arc<Mutex<QueueInner>>) {
             return;
         };
 
-        // Panaskan koneksi CDN di latar belakang sementara episode aktif masih berjalan
-        let prewarm_target = match &plan.mode {
-            FastDownloadMode::SingleStream { stream, .. } => {
-                Some((stream.url.clone(), stream.http_headers.clone()))
+        // Panaskan koneksi CDN di latar belakang HANYA bila tidak ada unduhan aktif lain yang
+        // sedang menyedot jalur penuh (mis. saat episode sebelumnya sudah masuk tahap Muxing),
+        // sehingga soket pra-panas tidak pernah berebut bandwidth atau menambah bufferbloat.
+        if !has_active_fast_downloads() {
+            let prewarm_target = match &plan.mode {
+                FastDownloadMode::SingleStream { stream, .. } => {
+                    Some((stream.url.clone(), stream.http_headers.clone()))
+                }
+                FastDownloadMode::DualStreamRemux { video, .. } => {
+                    Some((video.url.clone(), video.http_headers.clone()))
+                }
+                FastDownloadMode::AudioTranscode { audio, .. } => {
+                    Some((audio.url.clone(), audio.http_headers.clone()))
+                }
+                FastDownloadMode::PhotoAlbum { .. } => None,
+            };
+            if let Some((url, headers)) = prewarm_target {
+                let proxy = next_opts.proxy_url.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    prewarm_cdn_connections(&url, &headers, proxy.as_deref());
+                })
+                .await;
             }
-            FastDownloadMode::DualStreamRemux { video, .. } => {
-                Some((video.url.clone(), video.http_headers.clone()))
-            }
-            FastDownloadMode::AudioTranscode { audio, .. } => {
-                Some((audio.url.clone(), audio.http_headers.clone()))
-            }
-            FastDownloadMode::PhotoAlbum { .. } => None,
-        };
-        if let Some((url, headers)) = prewarm_target {
-            let proxy = next_opts.proxy_url.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                prewarm_cdn_connections(&url, &headers, proxy.as_deref());
-            })
-            .await;
         }
 
         let mut inner = state
@@ -461,7 +465,7 @@ struct QueueBridgeSink {
 }
 
 impl DownloadEventSink for QueueBridgeSink {
-    fn on_progress(&self, progress: DownloadProgress) {
+    fn on_progress(&self, mut progress: DownloadProgress) {
         let should_forward = {
             let mut inner = self
                 .state
@@ -471,6 +475,18 @@ impl DownloadEventSink for QueueBridgeSink {
                 if record.generation == self.generation && !is_terminal_status(record.task.status) {
                     if record.task.status == DownloadStatus::Queued {
                         record.task.status = DownloadStatus::Downloading;
+                    }
+                    if let Some(prev) = record.task.progress.as_ref() {
+                        if record.task.status == DownloadStatus::Downloading
+                            && progress.percent < prev.percent
+                        {
+                            progress.percent = prev.percent;
+                            progress.downloaded_bytes =
+                                progress.downloaded_bytes.max(prev.downloaded_bytes);
+                            if prev.total_bytes.is_some() {
+                                progress.total_bytes = prev.total_bytes;
+                            }
+                        }
                     }
                     record.task.progress = Some(progress.clone());
                     record.task.updated_at_epoch_ms = now_epoch_ms();

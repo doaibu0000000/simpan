@@ -30,8 +30,9 @@ const IOS_USER_AGENT: &str =
 /// Masa berlaku cache `visitorData` anonim publik YouTube (30 menit).
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(1800);
 
-/// Batas waktu cepat untuk jalur murni Rust agar segera fallback ke `yt-dlp` bila jaringan tersendat.
-pub const FAST_YOUTUBE_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+/// Batas waktu cepat untuk jalur murni Rust agar tetap tangguh saat jaringan sibuk
+/// sebelum fallback ke `yt-dlp`.
+pub const FAST_YOUTUBE_METADATA_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Pool koneksi HTTP/1.1 Keep-Alive menuju `www.youtube.com` yang dapat dilepas saat diam
 /// agar soket TLS Schannel tidak mengendap memakan RAM.
@@ -272,21 +273,20 @@ fn fetch_youtube_metadata_fast_blocking(
     };
     let agent = &agent;
 
-    // Jalur utama: klien `VISIONOS 1.02` + `visitorData` anonim (~90–160 ms, mengembalikan
-    // metadata lengkap + URL HTTPS DASH bebas 403 sampai byte terakhir untuk unduhan paralel 16-worker!)
+    // Jalur utama: klien `VISIONOS 1.02` + `visitorData` anonim (~90-180 ms, mengembalikan
+    // metadata lengkap + URL HTTPS DASH bebas 403 sampai byte terakhir untuk unduhan paralel!)
     if let Some(visitor_id) = get_or_fetch_visitor_data(agent, use_global_cache, false) {
         if let Some(meta) = call_visionos_player(agent, video_id, normalized_url, &visitor_id) {
             return Some(meta);
         }
-        // Bila visitorData cache kedaluwarsa, segarkan 1 kali lalu coba ulang
-        if use_global_cache {
-            if let Some(refreshed) = get_or_fetch_visitor_data(agent, true, true) {
-                if let Some(meta) =
-                    call_visionos_player(agent, video_id, normalized_url, &refreshed)
-                {
-                    return Some(meta);
-                }
-            }
+        // Bila visitorData cache kedaluwarsa atau terjadi jeda jaringan sesaat, segarkan & coba ulang
+        let retry_visitor = if use_global_cache {
+            get_or_fetch_visitor_data(agent, true, true).unwrap_or(visitor_id)
+        } else {
+            visitor_id
+        };
+        if let Some(meta) = call_visionos_player(agent, video_id, normalized_url, &retry_visitor) {
+            return Some(meta);
         }
     }
 

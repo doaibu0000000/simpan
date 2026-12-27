@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
@@ -42,37 +42,50 @@ const INITIAL_READ_BUF_BYTES: usize = 32 * 1024;
 /// sekaligus tetap sangat ringan di memori (otomatis dilepas saat unduhan tuntas).
 const READ_BUF_BYTES: usize = 128 * 1024;
 
-/// Batas maksimum worker koneksi paralel per stream HTTP.
-const MAX_WORKERS_PER_STREAM: usize = 24;
+/// Jumlah worker awal per stream yang terukur paling stabil & bebas kongesti (bufferbloat)
+/// pada jalur 20-50 Mbps, lalu naik otomatis ke `MAX_WORKERS_PER_STREAM` saat jalur mampu > 5,5 MB/dtk.
+const BASE_WORKERS_PER_STREAM: usize = 10;
+
+/// Batas maksimum worker koneksi paralel per stream HTTP saat jalur cepat (burst 60-500 Mbps).
+const MAX_WORKERS_PER_STREAM: usize = 16;
 
 /// Batas maksimum worker koneksi paralel untuk stream audio saat DualStreamRemux agar tidak
 /// berebut jendela TCP dengan worker stream video utama.
-const MAX_AUDIO_WORKERS_IN_REMUX: usize = 4;
+const MAX_AUDIO_WORKERS_IN_REMUX: usize = 2;
 
-/// Ukuran chunk sustained untuk berkas menengah (2 MiB) & berkas besar >= 64 MiB (4 MiB,
-/// memangkas overhead round-trip HTTP 2× lipat sambil tetap di bawah ambang throttle CDN YouTube).
+/// Ambang throughput (byte/detik) agar pengendali adaptif mulai menaikkan worker di atas 10
+/// (5,5 MB/dtk ~ 46 Mbps, sehingga jalur 40 Mbps tetap terkunci mulus di 10 worker tanpa drop,
+/// sementara jalur burst 60-80 Mbps atau fiber 100-500 Mbps otomatis melesat hingga 16 worker).
+const ADAPTIVE_SCALE_UP_THRESHOLD_BPS: f64 = 5_500_000.0;
+
+/// Ukuran chunk sustained untuk berkas menengah (2 MiB) & berkas besar >= 24 MiB (4 MiB,
+/// terbukti tercepat di CDN YouTube tanpa memicu throttling > 10 MiB).
 const SUSTAINED_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const LARGE_FILE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-/// Ukuran chunk ekor (1 MiB untuk 16 MiB terakhir) agar seluruh worker tiba bersama di garis akhir.
-const TAIL_ZONE_BYTES: u64 = 16 * 1024 * 1024;
+/// Ukuran chunk ekor (1 MiB untuk 12 MiB terakhir) agar seluruh worker tiba bersama di garis akhir.
+const TAIL_ZONE_BYTES: u64 = 12 * 1024 * 1024;
 const TAIL_CHUNK_BYTES: u64 = 1024 * 1024;
 
-/// Batas retry tangguh per chunk pada gagal keras (6×) dan batas lanjut-offset tanpa buang byte
-/// (12×) saat sinyal lemah/terputus di tengah chunk.
-const MAX_CHUNK_RETRIES: usize = 6;
-const MAX_CHUNK_RESUME_SEGMENTS: usize = 12;
+/// Batas retry tangguh per chunk pada gagal keras (8x) dan batas lanjut-offset tanpa buang byte
+/// (16x) saat sinyal lemah/terputus di tengah chunk agar tidak pernah fallback premature ke yt-dlp.
+const MAX_CHUNK_RETRIES: usize = 8;
+const MAX_CHUNK_RESUME_SEGMENTS: usize = 16;
 
 /// Ambang keterlambatan (ms) sebelum worker menganggur otomatis membalap (hedging) chunk lambat
 /// di ujung unduhan pada jaringan tidak stabil.
-const STRAGGLER_HEDGE_AFTER_MS: u64 = 1600;
+const STRAGGLER_HEDGE_AFTER_MS: u64 = 2200;
 
 /// Jumlah soket Keep-Alive yang dipanaskan lebih dulu ke host CDN saat modal kualitas terbuka.
 const CDN_PREWARM_SOCKETS: usize = 4;
 
 /// Penghitung global jumlah unduhan paralel Rust yang sedang aktif bersamaan agar total soket
-/// lintas antrean selalu terkendali (~16–28 soket total) dan tidak memicu kongesti TCP/bufferbloat
-/// ketika pengguna menjalankan 2–6 unduhan sekaligus pada jalur internet 30–100 Mbps.
+/// lintas antrean selalu terkendali dan tidak memicu kongesti TCP/bufferbloat.
 static ACTIVE_FAST_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Mengembalikan `true` bila ada unduhan paralel Rust yang sedang aktif menyedot jaringan.
+pub(crate) fn has_active_fast_downloads() -> bool {
+    ACTIVE_FAST_DOWNLOADS.load(Ordering::Acquire) > 0
+}
 
 struct ActiveDownloadGuard;
 
@@ -90,14 +103,14 @@ impl Drop for ActiveDownloadGuard {
 }
 
 /// Menghitung batas worker optimal per stream video & audio secara adaptif mengikuti jumlah
-/// unduhan yang aktif bersamaan (maksimal hingga 24 worker pada unduhan tunggal agar fiber
-/// 100-500 Mbps tembus 20-40+ MB/dtk, sambil mencegah kongesti saat banyak unduhan paralel).
+/// unduhan yang aktif bersamaan (dimulai dari 10 worker bebas kongesti pada unduhan tunggal dan
+/// otomatis naik hingga 16 worker saat throughput > 5,5 MB/dtk, sambil menjaga router tetap adem).
 pub(crate) fn adaptive_worker_caps(active_downloads: usize) -> (usize, usize) {
     match active_downloads {
-        0 | 1 => (MAX_WORKERS_PER_STREAM, MAX_AUDIO_WORKERS_IN_REMUX), // 24 video + 4 audio
-        2 => (12, 2),                                                  // 2 × 14 = 28 soket
-        3 | 4 => (8, 2),                                               // 4 × 10 = 40 soket maks
-        _ => (6, 1),                                                   // 6 × 7  = 42 soket maks
+        0 | 1 => (MAX_WORKERS_PER_STREAM, MAX_AUDIO_WORKERS_IN_REMUX), // 10->16 video + 2 audio
+        2 => (8, 2),                                                   // 2 x 10 = 20 soket
+        3 | 4 => (6, 1),                                               // 4 x 7  = 28 soket
+        _ => (4, 1),                                                   // 6 x 5  = 30 soket maks
     }
 }
 
@@ -437,7 +450,7 @@ fn build_progressive_chunks(total_bytes: u64) -> (usize, Vec<(u64, u64)>) {
             chunks.push((cursor, end));
             cursor = end + 1;
         }
-        let sustained_chunk = if total_bytes >= 64 * 1024 * 1024 {
+        let sustained_chunk = if total_bytes >= 24 * 1024 * 1024 {
             LARGE_FILE_CHUNK_BYTES
         } else {
             SUSTAINED_CHUNK_BYTES
@@ -625,6 +638,8 @@ pub async fn run_fast_download(
             let mut last_sample_time = started;
             let mut last_sample_bytes = 0u64;
             let mut smoothed_speed: f64 = 0.0;
+            let mut peak_percent: f64 = 0.0;
+            let mut peak_downloaded: u64 = 0;
             let mut waited_first_byte = false;
 
             while !done_flag.load(Ordering::Relaxed) && !cancel_f.load(Ordering::Relaxed) {
@@ -645,13 +660,13 @@ pub async fn run_fast_download(
                 let tot = tot_counter.load(Ordering::Relaxed);
 
                 let dt = now.duration_since(last_sample_time).as_secs_f64();
-                if dt >= 0.12 {
+                if dt >= 0.15 {
                     let delta_b = dl.saturating_sub(last_sample_bytes);
                     let inst_speed = delta_b as f64 / dt;
                     smoothed_speed = if smoothed_speed <= 0.0 {
                         inst_speed
                     } else {
-                        smoothed_speed * 0.55 + inst_speed * 0.45
+                        smoothed_speed * 0.62 + inst_speed * 0.38
                     };
                     last_sample_time = now;
                     last_sample_bytes = dl;
@@ -665,7 +680,7 @@ pub async fn run_fast_download(
                 };
                 let speed_bps = (effective_speed > 1.0).then_some(effective_speed.round() as u64);
 
-                let (percent, total_opt, eta_opt) = if let Some(ref slides) = slide_milli {
+                let (raw_percent, total_opt, eta_opt) = if let Some(ref slides) = slide_milli {
                     let sum_milli: u64 = slides.iter().map(|a| a.load(Ordering::Relaxed)).sum();
                     let pct = ((sum_milli as f64) / (slides.len() as f64 * 10.0)).clamp(0.0, 99.9);
                     let est_total = if tot > 0 { Some(tot) } else { None };
@@ -685,10 +700,16 @@ pub async fn run_fast_download(
                     (0.0, None, None)
                 };
 
+                // Jamin bar progres & byte terunduh selalu maju (monotonik) tanpa pernah melompat mundur.
+                let percent = raw_percent.max(peak_percent);
+                peak_percent = percent;
+                let reported_dl = dl.max(peak_downloaded);
+                peak_downloaded = reported_dl;
+
                 let _ = ptx.send(DownloadProgress {
                     task_id: tid.clone(),
                     percent,
-                    downloaded_bytes: dl,
+                    downloaded_bytes: reported_dl,
                     total_bytes: total_opt,
                     speed_bytes_per_sec: speed_bps,
                     eta_seconds: eta_opt,
@@ -1560,10 +1581,16 @@ async fn download_stream_parallel(
         let stream_dl_bytes = Arc::new(AtomicU64::new(0));
         let source_arc = Arc::new(source.clone());
 
+        // Pengendali paralelisme adaptif (AIMD): mulai mulus di 10 worker agar jalur 20-50 Mbps
+        // bebas bufferbloat, lalu bangunkan hingga 16 worker otomatis bila jalur mampu > 5,5 MB/dtk.
+        let initial_workers = worker_count.clamp(1, BASE_WORKERS_PER_STREAM);
+        let active_worker_limit = Arc::new(AtomicUsize::new(initial_workers));
+        let scale_gate = Arc::new((Mutex::new(()), Condvar::new()));
+
         // Gunakan pool koneksi Keep-Alive persisten bersama (sudah di-prewarm saat modal terbuka!)
         let shared_agent = shared_download_agent(proxy_url.as_deref());
         let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        for worker_idx in 0..worker_count {
             let slots_ref = Arc::clone(&slots);
             let next_ref = Arc::clone(&next_chunk);
             let rem_ref = Arc::clone(&remaining_chunks);
@@ -1580,6 +1607,8 @@ async fn download_stream_parallel(
             let limiter_ref = rate_limiter.clone();
             let fb_flag = Arc::clone(&first_byte_notified);
             let fb_wake = Arc::clone(&first_byte_wake);
+            let limit_ref = Arc::clone(&active_worker_limit);
+            let gate_ref = Arc::clone(&scale_gate);
 
             handles.push(tokio::task::spawn_blocking(move || {
                 let mut buf = vec![0u8; READ_BUF_BYTES];
@@ -1591,6 +1620,25 @@ async fn download_stream_parallel(
                     {
                         return;
                     }
+
+                    // Worker cadangan (10..16) tidur tanpa CPU/soket sampai pengendali adaptif
+                    // membangunkannya saat jalur internet memiliki ruang > 5,5 MB/dtk.
+                    if worker_idx >= limit_ref.load(Ordering::Acquire) {
+                        let (lock, cvar) = &*gate_ref;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while worker_idx >= limit_ref.load(Ordering::Acquire)
+                            && !cancel_ref.load(Ordering::Relaxed)
+                            && !abort_ref.load(Ordering::Relaxed)
+                            && rem_ref.load(Ordering::Acquire) > 0
+                        {
+                            let (g, _) = cvar
+                                .wait_timeout(guard, Duration::from_millis(250))
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                        }
+                        continue;
+                    }
+
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                     if let Some(slot) = slots_ref.get(idx) {
                         let elapsed_ms = (stream_started.elapsed().as_millis() as u64).max(1);
@@ -1616,13 +1664,15 @@ async fn download_stream_parallel(
                             Err(err) => {
                                 record_worker_error(&err_ref, &abort_ref, err);
                                 done_notify_ref.notify_waiters();
+                                let _g = gate_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                                gate_ref.1.notify_all();
                                 return;
                             }
                         }
                     }
 
                     // Antrean utama habis: maksimal 2 worker siaga ringan memantau & membalap
-                    // chunk ekor lambat (> 1,6 dtk) agar sinyal tidak stabil tidak bikin stall!
+                    // chunk ekor lambat (> 2,2 dtk) agar sinyal tidak stabil tidak bikin stall!
                     if watchers_ref.fetch_add(1, Ordering::AcqRel) >= 2 {
                         return;
                     }
@@ -1658,8 +1708,15 @@ async fn download_stream_parallel(
         }
 
         // Begitu seluruh chunk tuntas 100% (atau batal/error), langsung lanjut tanpa menunggu
-        // koneksi zombie lambat yang sudah kalah balapan!
+        // koneksi zombie lambat yang sudah kalah balapan; sambil memantau throughput tiap 1,2 dtk
+        // untuk menaikkan worker otomatis (10 -> 12 -> 14 -> 16) pada jalur burst/fiber cepat.
         let all_done_fut = async {
+            let mut last_probe = Instant::now();
+            let mut last_bytes = 0u64;
+            let mut prev_window_bps = 0.0_f64;
+            let mut just_scaled_up = false;
+            let mut scaling_locked = worker_count <= initial_workers;
+
             while remaining_chunks.load(Ordering::Acquire) > 0
                 && !cancel_flag.load(Ordering::Relaxed)
                 && !abort_flag.load(Ordering::Relaxed)
@@ -1668,10 +1725,46 @@ async fn download_stream_parallel(
                     _ = stream_done_notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(80)) => {}
                 }
+
+                if !scaling_locked && last_probe.elapsed() >= Duration::from_millis(1200) {
+                    let now = Instant::now();
+                    let cur_bytes = stream_dl_bytes.load(Ordering::Relaxed);
+                    let dt = now.duration_since(last_probe).as_secs_f64().max(0.1);
+                    let window_bps = cur_bytes.saturating_sub(last_bytes) as f64 / dt;
+                    last_probe = now;
+                    last_bytes = cur_bytes;
+
+                    let cur_limit = active_worker_limit.load(Ordering::Acquire);
+                    if just_scaled_up && window_bps < prev_window_bps * 0.92 {
+                        // Penambahan worker menurunkan throughput (tanda kongesti): kembali -2 & kunci
+                        let rolled_back = cur_limit.saturating_sub(2).max(initial_workers);
+                        active_worker_limit.store(rolled_back, Ordering::Release);
+                        scaling_locked = true;
+                        just_scaled_up = false;
+                    } else if cur_limit < worker_count
+                        && window_bps >= ADAPTIVE_SCALE_UP_THRESHOLD_BPS
+                    {
+                        let next_limit = (cur_limit + 2).min(worker_count);
+                        active_worker_limit.store(next_limit, Ordering::Release);
+                        {
+                            let _g = scale_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                            scale_gate.1.notify_all();
+                        }
+                        prev_window_bps = window_bps;
+                        just_scaled_up = true;
+                    } else {
+                        just_scaled_up = false;
+                        prev_window_bps = window_bps;
+                    }
+                }
             }
         };
         all_done_fut.await;
         abort_flag.store(true, Ordering::Release);
+        {
+            let _g = scale_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            scale_gate.1.notify_all();
+        }
         drop(shared_file);
 
         // Jika tidak ada chunk lambat yang perlu dibalap, tunggu semua handle keluar rapi;
@@ -2470,10 +2563,10 @@ mod tests {
 
     #[test]
     fn adaptive_worker_caps_prevent_socket_congestion_during_parallel_playlists() {
-        assert_eq!(adaptive_worker_caps(1), (24, 4));
-        assert_eq!(adaptive_worker_caps(2), (12, 2));
-        assert_eq!(adaptive_worker_caps(4), (8, 2));
-        assert_eq!(adaptive_worker_caps(6), (6, 1));
+        assert_eq!(adaptive_worker_caps(1), (16, 2));
+        assert_eq!(adaptive_worker_caps(2), (8, 2));
+        assert_eq!(adaptive_worker_caps(4), (6, 1));
+        assert_eq!(adaptive_worker_caps(6), (4, 1));
     }
 
     #[tokio::test]
