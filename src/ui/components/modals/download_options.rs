@@ -742,6 +742,7 @@ pub fn show_download_options_modal(
     Area::new(Id::new("simpan_dl_options_sheet_scrim"))
         .order(Order::Middle)
         .fixed_pos(screen.min)
+        .fade_in(false)
         .interactable(true)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -768,6 +769,7 @@ pub fn show_download_options_modal(
     Area::new(Id::new("simpan_dl_options_sheet"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             Frame::NONE
                 .fill(sheet_bg)

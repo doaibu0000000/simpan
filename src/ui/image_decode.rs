@@ -5,7 +5,7 @@
 //!   `HighQualityCubic` tanpa menanamkan ratusan KB kodek `zune-jpeg` / `moxcms` / `png`
 //!   ke dalam biner, dilengkapi fallback murni Rust `image-webp` bila sistem belum memiliki
 //!   ekstensi WebP Microsoft.
-//! - **macOS & Linux:** Memakai pustaka `image` (PNG, JPEG, WebP) dengan filter `Lanczos3`.
+//! - **macOS, Linux, & Android:** Memakai pustaka `image` (PNG, JPEG, WebP) dengan filter bilinear `Triangle`.
 
 /// Menghitung dimensi target thumbnail proporsional agar sisi terpanjang tidak melebihi
 /// `max_edge` tanpa pernah membesarkan (*upscale*) gambar kecil.
@@ -58,7 +58,9 @@ mod unix_decode {
         let resized = match max_edge {
             Some(limit) if decoded.width() > limit || decoded.height() > limit => {
                 let (w, h) = compute_thumbnail_dimensions(decoded.width(), decoded.height(), limit);
-                decoded.resize_exact(w, h, FilterType::Lanczos3)
+                // Filter bilinear (`Triangle`) ~10x lebih cepat daripada `Lanczos3` di CPU mobile
+                // dengan hasil tajam bebas artefak untuk thumbnail dan pratinjau layar penuh.
+                decoded.resize_exact(w, h, FilterType::Triangle)
             }
             _ => decoded,
         };

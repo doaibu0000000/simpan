@@ -1,7 +1,7 @@
 //! Penampil galeri foto layar penuh bawaan Simpan (murni Rust + `egui`).
 //!
 //! Fitur utama:
-//! - Tampilan layar penuh gelap (`#000000`) bergaya Galeri HP dengan foto HD tajam (`1080 px`).
+//! - Tampilan layar penuh gelap (`#000000`) bergaya Galeri HP dengan foto HD tajam (`1440 px`).
 //! - Preload paralel jendela geser (`-2..=+4`, hingga 7 tekstur HD aktif) agar perpindahan slide
 //!   kiri/kanan terasa instan realtime (0 ms) tanpa jeda layar hitam, lalu seluruh tekstur langsung
 //!   dilepas seketika saat penampil ditutup.
@@ -12,16 +12,16 @@
 //!   tersinkronisasi langsung dengan daftar pilihan unduhan di modal `Opsi Unduhan`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use egui::epaint::RectShape;
 use egui::{
     pos2, vec2, Align2, Area, Color32, ColorImage, Context, CornerRadius, FontId, Id, Key, Order,
-    Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextureFilter, TextureHandle, TextureOptions,
+    Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
 };
 
-use crate::core::http::fetch_bytes_blocking;
+use crate::core::http::{fetch_image_bytes_cached, get_cached_image_bytes};
 use crate::core::models::GalleryPhotoItem;
 #[cfg(target_os = "android")]
 use crate::ui::android_ui::{android_safe_bottom, android_safe_top};
@@ -29,9 +29,10 @@ use crate::ui::icons::{paint_icon, paint_refresh_icon, IconKind};
 use crate::ui::image_decode::decode_rgba_image;
 use crate::ui::thumbnails::ThumbnailCache;
 
-/// Sisi terpanjang tekstur HD di penampil layar penuh (tepat 1:1 lebar layar FHD+ 1080 px:
-/// tetap sangat tajam sekaligus ~30% lebih cepat didekode dan lebih hemat RAM daripada 1280 px).
-const LIGHTBOX_MAX_EDGE: u32 = 1080;
+/// Sisi terpanjang tekstur HD di penampil layar penuh (1440 px: foto potret 3:4 menjadi
+/// tepat 1080x1440 sesuai lebar piksel layar FHD+ 1080 px sehingga tajam 1:1 penuh tanpa
+/// downscale, lebih cepat didekode, serta lebih hemat RAM tanpa piramida mipmap CPU).
+const LIGHTBOX_MAX_EDGE: u32 = 1440;
 /// Batas ukuran berkas gambar HD maksimum yang aman dibaca ke memori (16 MB).
 const LIGHTBOX_MAX_BYTES: usize = 16 * 1024 * 1024;
 const LIGHTBOX_TIMEOUT: Duration = Duration::from_secs(12);
@@ -273,14 +274,10 @@ impl PhotoViewerState {
                     self.in_flight.remove(&index);
                     self.failed.remove(&index);
                     if self.is_within_cache_window(index) {
-                        let tex_opts = TextureOptions {
-                            mipmap_mode: Some(TextureFilter::Linear),
-                            ..TextureOptions::LINEAR
-                        };
                         let handle = ctx.load_texture(
                             format!("lightbox:{session_id}:{index}"),
                             image,
-                            tex_opts,
+                            TextureOptions::LINEAR,
                         );
                         self.textures.insert(index, handle);
                     }
@@ -301,6 +298,32 @@ impl PhotoViewerState {
         let min_i = cur.saturating_sub(PRELOAD_BEHIND);
         let max_i = cur.saturating_add(PRELOAD_AHEAD);
         self.textures.retain(|&idx, _| idx >= min_i && idx <= max_i);
+    }
+
+    /// Mendekode foto aktif secara instan (< 20 ms) sebelum frame pertama digambar apabila
+    /// byte mentahnya sudah berada di RAM cache bersama atau penyimpanan lokal, sehingga
+    /// penampil layar penuh langsung tampil jernih HD tanpa jeda gambar buram.
+    fn try_decode_current_from_fast_source(&mut self, ctx: &Context) {
+        let idx = self.current_index;
+        if self.textures.contains_key(&idx) || self.failed.contains(&idx) {
+            return;
+        }
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        let Some(bytes) = try_read_item_fast_bytes(item) else {
+            return;
+        };
+        if let Ok((w, h, rgba)) = decode_rgba_image(&bytes, Some(LIGHTBOX_MAX_EDGE)) {
+            let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let handle = ctx.load_texture(
+                format!("lightbox:{}:{idx}", self.session_id),
+                image,
+                TextureOptions::LINEAR,
+            );
+            self.in_flight.remove(&idx);
+            self.textures.insert(idx, handle);
+        }
     }
 
     fn ensure_neighbor_loads(
@@ -361,11 +384,17 @@ pub fn aspect_fit_rect(tex_size: [usize; 2], bounds: Rect) -> Rect {
     Rect::from_center_size(bounds.center(), vec2(w, h))
 }
 
-fn load_hd_photo_item(
-    item: &GalleryPhotoItem,
-    proxy_url: Option<&str>,
-) -> Result<ColorImage, String> {
-    let mut bytes_opt: Option<Vec<u8>> = None;
+fn try_read_item_fast_bytes(item: &GalleryPhotoItem) -> Option<Arc<Vec<u8>>> {
+    if let Some(url) = item
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(cached) = get_cached_image_bytes(url) {
+            return Some(cached);
+        }
+    }
 
     if let Some(local) = item
         .local_path
@@ -378,21 +407,28 @@ fn load_hd_photo_item(
             if let Ok(b) =
                 crate::core::android_bridge::android_read_uri_bytes(local, LIGHTBOX_MAX_BYTES)
             {
-                bytes_opt = Some(b);
+                return Some(Arc::new(b));
             }
         }
-        if bytes_opt.is_none() && !local.starts_with("content://") {
+        if !local.starts_with("content://") {
             if let Ok(meta) = std::fs::metadata(local) {
                 if meta.len() > 0 && meta.len() <= LIGHTBOX_MAX_BYTES as u64 {
                     if let Ok(b) = std::fs::read(local) {
-                        bytes_opt = Some(b);
+                        return Some(Arc::new(b));
                     }
                 }
             }
         }
     }
 
-    let bytes = match bytes_opt {
+    None
+}
+
+fn load_hd_photo_item(
+    item: &GalleryPhotoItem,
+    proxy_url: Option<&str>,
+) -> Result<ColorImage, String> {
+    let bytes = match try_read_item_fast_bytes(item) {
         Some(b) => b,
         None => {
             let url = item
@@ -401,7 +437,7 @@ fn load_hd_photo_item(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Sumber gambar tidak tersedia.".to_string())?;
-            fetch_bytes_blocking(url, proxy_url, LIGHTBOX_TIMEOUT, LIGHTBOX_MAX_BYTES)?
+            fetch_image_bytes_cached(url, proxy_url, LIGHTBOX_TIMEOUT, LIGHTBOX_MAX_BYTES)?
         }
     };
 
@@ -425,6 +461,7 @@ pub fn show_photo_viewer_modal(
     }
 
     state.poll_loads(ctx);
+    state.try_decode_current_from_fast_source(ctx);
     state.ensure_neighbor_loads(proxy_url, runtime, ctx);
 
     let screen = ctx.content_rect();
@@ -481,6 +518,7 @@ pub fn show_photo_viewer_modal(
     Area::new(Id::new("simpan_fullscreen_photo_viewer"))
         .order(Order::Tooltip)
         .fixed_pos(screen.min)
+        .fade_in(false)
         .interactable(true)
         .show(ctx, |ui| {
             // 1. Latar belakang hitam pekat penuh (identik Galeri HP) + layer geser horizontal

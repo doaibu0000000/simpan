@@ -658,6 +658,31 @@ impl SimpanApp {
                     .unwrap_or_else(|| media.url.clone());
                 self.prewarm_media_cdn(&media);
                 self.start_background_hydration_if_needed(&norm_url, &media);
+                // Langsung panaskan tekstur thumbnail utama + 6 slide awal sebelum frame pertama modal!
+                if let Some(thumb) = media.thumbnail_url.as_deref() {
+                    let _ = self.thumbnails.get_or_request(
+                        thumb,
+                        self.settings.proxy_url.as_deref(),
+                        self.runtime.handle(),
+                        &self.ctx,
+                    );
+                }
+                let slide_urls: Vec<&str> = media
+                    .formats
+                    .iter()
+                    .filter(|f| f.vcodec.as_deref() == Some("image"))
+                    .filter_map(|f| f.stream_url.as_deref())
+                    .take(8)
+                    .collect();
+                if !slide_urls.is_empty() {
+                    self.thumbnails.prefetch_urls(
+                        &slide_urls,
+                        6,
+                        self.settings.proxy_url.as_deref(),
+                        self.runtime.handle(),
+                        &self.ctx,
+                    );
+                }
                 self.download_options.open_media(
                     media,
                     resp.presets,
@@ -1966,9 +1991,16 @@ impl SimpanApp {
         #[cfg(target_os = "android")]
         self.android_ui_state.trim_idle_buffers();
         release_idle_download_pools();
-        release_idle_youtube_pools();
-        release_idle_social_pools();
-        release_idle_thumbnail_pool();
+        let browsing_media = self.download_options.open || self.photo_viewer.open;
+        if !browsing_media && self.url_text.trim().is_empty() {
+            release_idle_youtube_pools();
+            release_idle_social_pools();
+        }
+        // Jangan pernah menghapus RAW_IMAGE_CACHE saat modal Opsi Unduhan atau penampil
+        // foto sedang terbuka agar klik foto langsung tampil HD jernih pada frame pertama.
+        if !browsing_media {
+            release_idle_thumbnail_pool();
+        }
         self.hydration_channels.clear();
         self.hydration_channels.shrink_to_fit();
         self.postprocessors.clear();

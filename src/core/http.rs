@@ -4,8 +4,9 @@
 //! - Fallback pengambilan halaman publik Threads bila `yt-dlp` belum memiliki extractor bawaan.
 //! - Pengunduhan gambar thumbnail media secara asinkron untuk UI `egui`.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -149,11 +150,113 @@ fn shared_thumbnail_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::A
         .clone()
 }
 
-/// Melepas pool koneksi Keep-Alive thumbnail ketika aplikasi sedang menganggur agar RAM minimal.
+/// Batas memori cache byte gambar mentah sementara agar thumbnail modal dan penampil HD
+/// layar penuh berbagi payload JPEG/PNG/WebP yang sama tanpa pernah mengunduh ulang dari CDN.
+const MAX_RAW_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RAW_IMAGE_CACHE_ENTRIES: usize = 20;
+
+struct RawImageCache {
+    entries: HashMap<String, Arc<Vec<u8>>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl RawImageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(url).cloned()
+    }
+
+    fn insert(&mut self, url: String, data: Arc<Vec<u8>>) {
+        let len = data.len();
+        if len == 0 || len > MAX_RAW_IMAGE_CACHE_BYTES / 2 {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&url) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|u| u != &url);
+        }
+        while self.entries.len() >= MAX_RAW_IMAGE_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(len) > MAX_RAW_IMAGE_CACHE_BYTES
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.order.push_back(url.clone());
+        self.entries.insert(url, data);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+}
+
+static RAW_IMAGE_CACHE: OnceLock<Mutex<RawImageCache>> = OnceLock::new();
+
+fn raw_image_cache() -> &'static Mutex<RawImageCache> {
+    RAW_IMAGE_CACHE.get_or_init(|| Mutex::new(RawImageCache::new()))
+}
+
+/// Mengambil byte gambar mentah dari RAM cache dalam < 0,01 ms tanpa jaringan (jika sudah dimuat).
+pub fn get_cached_image_bytes(url: &str) -> Option<Arc<Vec<u8>>> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    raw_image_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(trimmed))
+}
+
+/// Mengambil byte gambar melalui RAM cache bersama terlebih dulu, dan hanya mengunduh lewat
+/// pool Keep-Alive bila belum tersedia di RAM (menghilangkan unduhan ganda thumbnail vs HD).
+pub fn fetch_image_bytes_cached(
+    url: &str,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Arc<Vec<u8>>, String> {
+    let trimmed = url.trim();
+    if let Some(hit) = get_cached_image_bytes(trimmed) {
+        return Ok(hit);
+    }
+    let bytes = Arc::new(fetch_bytes_blocking(
+        trimmed, proxy_url, timeout, max_bytes,
+    )?);
+    if let Ok(mut cache) = raw_image_cache().lock() {
+        cache.insert(trimmed.to_string(), Arc::clone(&bytes));
+    }
+    Ok(bytes)
+}
+
+/// Melepas pool koneksi Keep-Alive dan RAM cache byte gambar mentah ketika aplikasi menganggur.
 pub fn release_idle_thumbnail_pool() {
     if let Some(lock) = SHARED_THUMBNAIL_AGENT.get() {
         if let Ok(mut guard) = lock.lock() {
             *guard = None;
+        }
+    }
+    if let Some(lock) = RAW_IMAGE_CACHE.get() {
+        if let Ok(mut cache) = lock.lock() {
+            cache.clear();
         }
     }
 }
@@ -229,5 +332,17 @@ mod tests {
         let _ = build_http_agent(None, Duration::from_secs(5));
         let _ = build_http_agent(Some("http://127.0.0.1:8080"), Duration::from_secs(5));
         let _ = build_http_agent(Some("socks5://127.0.0.1:1080"), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn raw_image_cache_stores_evicts_and_clears_cleanly() {
+        let mut cache = RawImageCache::new();
+        let data = Arc::new(vec![0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]);
+        cache.insert("https://cdn.example/a.jpg".to_string(), Arc::clone(&data));
+        assert_eq!(cache.get("https://cdn.example/a.jpg"), Some(data));
+        assert_eq!(cache.total_bytes, 8);
+        cache.clear();
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.get("https://cdn.example/a.jpg").is_none());
     }
 }

@@ -257,6 +257,8 @@ pub async fn fetch_media_info(url: &str, settings: &AppSettings) -> FetchMediaIn
                         let media = normalize_media_info(&raw_meta, &parsed_url);
                         let presets =
                             build_quality_presets_for_platform(&media.formats, media.platform);
+                        prewarm_primary_thumbnail_bytes(&media, settings.proxy_url.as_deref())
+                            .await;
                         return FetchMediaInfoResponse {
                             ok: true,
                             media: Some(media),
@@ -283,6 +285,9 @@ pub async fn fetch_media_info(url: &str, settings: &AppSettings) -> FetchMediaIn
                     }
                     let presets =
                         build_quality_presets_for_platform(&media.formats, media.platform);
+                    // Panaskan byte gambar thumbnail pertama ke RAM cache (batas maks 1100 ms)
+                    // agar saat modal Opsi Unduhan terbuka, gambar langsung muncul tajam tanpa kotak kosong.
+                    prewarm_primary_thumbnail_bytes(&media, settings.proxy_url.as_deref()).await;
                     return FetchMediaInfoResponse {
                         ok: true,
                         media: Some(media),
@@ -330,6 +335,41 @@ pub async fn fetch_media_info(url: &str, settings: &AppSettings) -> FetchMediaIn
         )
         .await
     }
+}
+
+/// Mengunduh lebih dulu byte gambar thumbnail pertama ke RAM cache bersama (maks 1100 ms)
+/// agar modal `Opsi Unduhan` langsung menampilkan gambar tajam seketika pada frame pertama
+/// dan penampil layar penuh bisa langsung memakai byte tersebut tanpa mengunduh ulang.
+async fn prewarm_primary_thumbnail_bytes(media: &MediaInfo, proxy_url: Option<&str>) {
+    let Some(thumb_url) = media
+        .thumbnail_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            media
+                .formats
+                .iter()
+                .find(|f| f.vcodec.as_deref() == Some("image"))
+                .and_then(|f| f.stream_url.as_deref())
+        })
+        .map(ToString::to_string)
+    else {
+        return;
+    };
+    if crate::core::http::get_cached_image_bytes(&thumb_url).is_some() {
+        return;
+    }
+    let proxy_owned = proxy_url.map(ToString::to_string);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _ = crate::core::http::fetch_image_bytes_cached(
+            &thumb_url,
+            proxy_owned.as_deref(),
+            Duration::from_secs(8),
+            8 * 1024 * 1024,
+        );
+    });
+    let _ = tokio::time::timeout(Duration::from_millis(1100), handle).await;
 }
 
 /// Menghidrasi daftar `FormatOption` lengkap dengan URL stream bertanda tangan penuh

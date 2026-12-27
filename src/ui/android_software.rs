@@ -307,7 +307,7 @@ impl AndroidSoftwareHost {
             app: None,
             renderer: SoftwareRenderer::new(),
             next_repaint: None,
-            memory_trim_at: Some(Instant::now() + Duration::from_secs(3)),
+            memory_trim_at: Some(Instant::now() + Duration::from_secs(25)),
             was_active_work: false,
             ime_requested: false,
             os_ime_visible: false,
@@ -809,7 +809,7 @@ impl AndroidSoftwareHost {
         if explicit_trim || (self.was_active_work && !active_now) {
             self.schedule_memory_trim(Duration::from_millis(2500));
         } else if !active_now && self.memory_trim_at.is_none() {
-            self.memory_trim_at = Some(Instant::now() + Duration::from_millis(3500));
+            self.memory_trim_at = Some(Instant::now() + Duration::from_secs(15));
         }
         self.was_active_work = active_now;
     }

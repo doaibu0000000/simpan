@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use egui::{pos2, ColorImage, Context, Rect, TextureFilter, TextureHandle, TextureOptions};
 
-use crate::core::http::fetch_bytes_blocking;
+use crate::core::http::{fetch_image_bytes_cached, get_cached_image_bytes};
 use crate::ui::image_decode::decode_rgba_image;
 
 const MAX_CACHED_TEXTURES: usize = 32;
@@ -192,11 +192,19 @@ impl ThumbnailCache {
             {
                 continue;
             }
-            let _ = self.get_or_request(trimmed, proxy_url, runtime, ctx);
+            if let Some((failed_at, attempts)) = self.failed.get(trimmed) {
+                if *attempts > THUMBNAIL_MAX_RETRIES
+                    || failed_at.elapsed() < THUMBNAIL_RETRY_COOLDOWN
+                {
+                    continue;
+                }
+            }
+            self.spawn_thumbnail_load(trimmed, proxy_url, runtime, ctx);
         }
     }
 
-    /// Mengembalikan `TextureHandle` bila sudah siap, atau memicu unduhan latar belakang satu kali.
+    /// Mengembalikan `TextureHandle` bila sudah siap, mendekode seketika dari RAM cache bila
+    /// byte gambar sudah dipanaskan sebelumnya, atau memicu unduhan latar belakang satu kali.
     pub fn get_or_request(
         &mut self,
         url: &str,
@@ -211,6 +219,26 @@ impl ThumbnailCache {
 
         if self.textures.contains_key(trimmed) {
             return self.textures.get(trimmed);
+        }
+
+        // Fast path 0-delay: bila byte gambar sudah dipanaskan di RAM cache (mis. saat
+        // pengambilan metadata), dekode langsung dalam ~15 ms agar frame 0 tidak pernah kosong!
+        if let Some(raw_bytes) = get_cached_image_bytes(trimmed) {
+            if let Ok((width, height, rgba)) = decode_rgba_image(&raw_bytes, Some(THUMB_MAX_EDGE)) {
+                let image =
+                    ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+                let tex_opts = TextureOptions {
+                    mipmap_mode: Some(TextureFilter::Linear),
+                    ..TextureOptions::LINEAR
+                };
+                let handle = ctx.load_texture(format!("thumb:{trimmed}"), image, tex_opts);
+                self.in_flight.remove(trimmed);
+                self.failed.remove(trimmed);
+                self.order.push_back(trimmed.to_string());
+                self.textures.insert(trimmed.to_string(), handle);
+                self.evict_if_needed();
+                return self.textures.get(trimmed);
+            }
         }
 
         if self.in_flight.contains(trimmed) {
@@ -228,6 +256,17 @@ impl ThumbnailCache {
             }
         }
 
+        self.spawn_thumbnail_load(trimmed, proxy_url, runtime, ctx);
+        None
+    }
+
+    fn spawn_thumbnail_load(
+        &mut self,
+        trimmed: &str,
+        proxy_url: Option<&str>,
+        runtime: &tokio::runtime::Handle,
+        ctx: &Context,
+    ) {
         self.in_flight.insert(trimmed.to_string());
         let url_owned = trimmed.to_string();
         let proxy_owned = proxy_url.map(str::to_string);
@@ -245,8 +284,6 @@ impl ThumbnailCache {
             let _ = tx.send(outcome);
             ctx_clone.request_repaint();
         });
-
-        None
     }
 
     /// Melepas tekstur thumbnail yang sudah tidak ditampilkan di layar (mis. setelah daftar dibersihkan).
@@ -277,7 +314,7 @@ impl ThumbnailCache {
 }
 
 fn fetch_and_decode_thumbnail(url: &str, proxy_url: Option<&str>) -> Result<ColorImage, String> {
-    let bytes = fetch_bytes_blocking(url, proxy_url, THUMBNAIL_TIMEOUT, MAX_THUMBNAIL_BYTES)?;
+    let bytes = fetch_image_bytes_cached(url, proxy_url, THUMBNAIL_TIMEOUT, MAX_THUMBNAIL_BYTES)?;
     let (width, height, rgba) = decode_rgba_image(&bytes, Some(THUMB_MAX_EDGE))?;
     Ok(ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
