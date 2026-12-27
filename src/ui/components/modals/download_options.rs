@@ -1004,12 +1004,13 @@ pub fn show_download_options_modal(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                                 if let Some(pl) = &state.playlist {
-                                    android_dl_meta_pill(
-                                        ui,
-                                        tonal_bg,
-                                        text_secondary,
-                                        &format!("{} video", pl.available_count),
-                                    );
+                                    let sel = state.selected_playlist_ids.len();
+                                    let badge = if sel == pl.available_count {
+                                        format!("{} video", pl.available_count)
+                                    } else {
+                                        format!("{sel}/{} dipilih", pl.available_count)
+                                    };
+                                    android_dl_meta_pill(ui, tonal_bg, text_secondary, &badge);
                                 } else if let Some(media) = &state.media {
                                     if !is_photo_only_media {
                                         if let Some(dur) = media
@@ -1073,54 +1074,83 @@ pub fn show_download_options_modal(
 
                     ui.add_space(12.0);
 
-                    // Isi utama terkelompok (gulir vertikal aman dan bebas scrollbar)
-                    let max_scroll_h = (screen.height() - safe_bottom - 260.0).clamp(
-                        190.0,
-                        if cfg!(target_os = "android") {
-                            440.0
-                        } else {
-                            490.0
-                        },
-                    );
-
-                    android_smooth_scroll_vertical(
-                        ui,
-                        "simpan_android_dl_options_scroll",
-                        Some(max_scroll_h),
-                        [false, true],
-                        Some(sheet_bg),
-                        |ui| {
+                    // Isi utama terkelompok (bebas scrollbar; pada Playlist/Carousel bar cari & kualitas diam)
+                    if is_playlist_mode {
+                        let list_max_h = (screen.height() - safe_bottom - 430.0).clamp(
+                            148.0,
+                            if cfg!(target_os = "android") {
+                                236.0
+                            } else {
+                                268.0
+                            },
+                        );
+                        ui.vertical(|ui| {
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 10.0;
-
-                            if is_playlist_mode {
-                                show_android_playlist_sheet_body(
-                                    ui,
-                                    inner_w,
-                                    group_bg,
-                                    tonal_bg,
-                                    tonal_pressed,
-                                    divider_col,
-                                    chip_active_bg,
-                                    chip_active_border,
-                                    text_primary,
-                                    text_secondary,
-                                    state,
-                                );
-                            } else if is_carousel_mode {
-                                show_android_carousel_sheet_body(
-                                    ui,
-                                    inner_w,
-                                    group_bg,
-                                    tonal_bg,
-                                    divider_col,
-                                    chip_active_bg,
-                                    chip_active_border,
-                                    text_primary,
-                                    text_secondary,
-                                    state,
-                                );
+                            show_android_playlist_sheet_body(
+                                ui,
+                                inner_w,
+                                list_max_h,
+                                group_bg,
+                                tonal_bg,
+                                tonal_pressed,
+                                divider_col,
+                                chip_active_bg,
+                                chip_active_border,
+                                text_primary,
+                                text_secondary,
+                                accent,
+                                state,
+                            );
+                        });
+                    } else if is_carousel_mode {
+                        let list_max_h = (screen.height() - safe_bottom - 380.0).clamp(
+                            148.0,
+                            if cfg!(target_os = "android") {
+                                250.0
                             } else {
+                                300.0
+                            },
+                        );
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            show_android_carousel_sheet_body(
+                                ui,
+                                inner_w,
+                                list_max_h,
+                                group_bg,
+                                tonal_bg,
+                                tonal_pressed,
+                                divider_col,
+                                chip_active_bg,
+                                chip_active_border,
+                                text_primary,
+                                text_secondary,
+                                accent,
+                                state,
+                            );
+                        });
+                    } else {
+                        let max_scroll_h = (screen.height() - safe_bottom - 260.0).clamp(
+                            190.0,
+                            if cfg!(target_os = "android") {
+                                440.0
+                            } else {
+                                490.0
+                            },
+                        );
+
+                        android_smooth_scroll_vertical(
+                            ui,
+                            "simpan_android_dl_options_scroll",
+                            Some(max_scroll_h),
+                            [false, true],
+                            Some(sheet_bg),
+                            |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 10.0;
+
                                 show_android_single_sheet_body(
                                     ui,
                                     inner_w,
@@ -1135,9 +1165,9 @@ pub fn show_download_options_modal(
                                     accent,
                                     state,
                                 );
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
 
                     ui.add_space(14.0);
 
@@ -1732,12 +1762,21 @@ fn show_android_single_sheet_body(
                     }
 
                     if state.show_extra_subtitles {
-                        ui.add(
-                            TextEdit::singleline(&mut state.subtitle_filter)
-                                .hint_text("Cari bahasa subtitle...")
-                                .desired_width((card_inner_w - 16.0).max(160.0)),
-                        );
                         ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            paint_modern_search_field(
+                                ui,
+                                "simpan_sub_filter_input",
+                                &mut state.subtitle_filter,
+                                "Cari bahasa subtitle...",
+                                (card_inner_w - 16.0).max(160.0),
+                                accent,
+                                text_primary,
+                                text_secondary,
+                            );
+                        });
+                        ui.add_space(6.0);
                         let needle = state.subtitle_filter.trim().to_ascii_lowercase();
                         for idx in 0..state.catalog.extra_subtitles.len() {
                             let sub = &state.catalog.extra_subtitles[idx];
@@ -1781,51 +1820,55 @@ fn show_android_single_sheet_body(
 fn show_android_carousel_sheet_body(
     ui: &mut Ui,
     inner_w: f32,
+    list_max_h: f32,
     group_bg: Color32,
     tonal_bg: Color32,
+    tonal_pressed: Color32,
     divider_col: Color32,
     chip_active_bg: Color32,
     chip_active_border: Color32,
     text_primary: Color32,
     text_secondary: Color32,
+    accent: Color32,
     state: &mut DownloadOptionsState,
 ) {
     let total = state.carousel_items.len();
     let selected_count = state.selected_carousel_indexes.len();
+    let card_inner_w = (inner_w - 24.0).max(200.0);
 
     Frame::NONE
         .fill(group_bg)
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width((inner_w - 24.0).max(200.0));
+            ui.set_width(card_inner_w);
             ui.spacing_mut().item_spacing.y = 8.0;
 
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{selected_count} dari {total} klip dipilih"))
-                        .size(13.0)
+                        .size(12.5)
+                        .strong()
                         .color(text_secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = if selected_count == total {
-                        "Batal semua"
+                    let all_sel = selected_count == total && total > 0;
+                    let lbl = if all_sel {
+                        "Lepas semua"
                     } else {
                         "Pilih semua"
                     };
-                    if android_dl_choice_chip(
+                    if paint_modern_tonal_toggle(
                         ui,
                         lbl,
-                        false,
+                        !all_sel,
                         tonal_bg,
-                        chip_active_bg,
-                        chip_active_border,
+                        tonal_pressed,
                         text_primary,
-                        text_secondary,
                     )
                     .clicked()
                     {
-                        if selected_count == total {
+                        if all_sel {
                             state.selected_carousel_indexes.clear();
                         } else {
                             state.selected_carousel_indexes =
@@ -1835,32 +1878,58 @@ fn show_android_carousel_sheet_body(
                 });
             });
 
-            for (i, item) in state.carousel_items.iter().enumerate() {
-                if i > 0 {
-                    let (drect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(drect, CornerRadius::ZERO, divider_col);
-                }
-                let mut checked = state.selected_carousel_indexes.contains(&item.index);
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut checked, "").changed() {
-                        if checked {
-                            state.selected_carousel_indexes.insert(item.index);
-                        } else {
-                            state.selected_carousel_indexes.remove(&item.index);
+            let (drect, _) = ui.allocate_exact_size(vec2(card_inner_w, 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(drect, CornerRadius::ZERO, divider_col);
+
+            android_smooth_scroll_vertical(
+                ui,
+                "simpan_carousel_items_scroll",
+                Some(list_max_h),
+                [false, true],
+                Some(group_bg),
+                |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, item) in state.carousel_items.iter().enumerate() {
+                        if i > 0 {
+                            let (dr, _) =
+                                ui.allocate_exact_size(vec2(card_inner_w, 1.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    pos2(dr.left() + 36.0, dr.top()),
+                                    pos2(dr.right() - 4.0, dr.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                divider_col,
+                            );
+                        }
+                        let checked = state.selected_carousel_indexes.contains(&item.index);
+                        let tag = format_duration(item.duration_seconds)
+                            .or_else(|| item.resolution.clone());
+                        let label = format!("#{} {}", item.index, item.title);
+                        if paint_modern_selectable_item_row(
+                            ui,
+                            card_inner_w,
+                            checked,
+                            true,
+                            &label,
+                            tag.as_deref(),
+                            accent,
+                            text_primary,
+                            text_secondary,
+                        )
+                        .clicked()
+                        {
+                            if checked {
+                                state.selected_carousel_indexes.remove(&item.index);
+                            } else {
+                                state.selected_carousel_indexes.insert(item.index);
+                            }
                         }
                     }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("#{} {}", item.index, item.title))
-                                .size(13.5)
-                                .color(text_primary),
-                        )
-                        .truncate(),
-                    );
-                });
-            }
+                },
+            );
         });
 
     Frame::NONE
@@ -1868,7 +1937,7 @@ fn show_android_carousel_sheet_body(
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width((inner_w - 24.0).max(200.0));
+            ui.set_width(card_inner_w);
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
                 RichText::new("Kualitas")
@@ -1902,6 +1971,7 @@ fn show_android_carousel_sheet_body(
 fn show_android_playlist_sheet_body(
     ui: &mut Ui,
     inner_w: f32,
+    list_max_h: f32,
     group_bg: Color32,
     tonal_bg: Color32,
     tonal_pressed: Color32,
@@ -1910,39 +1980,62 @@ fn show_android_playlist_sheet_body(
     chip_active_border: Color32,
     text_primary: Color32,
     text_secondary: Color32,
+    accent: Color32,
     state: &mut DownloadOptionsState,
 ) {
     let Some(playlist) = state.playlist.clone() else {
         return;
     };
+    let card_inner_w = (inner_w - 24.0).max(200.0);
 
     Frame::NONE
         .fill(group_bg)
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width((inner_w - 24.0).max(200.0));
+            ui.set_width(card_inner_w);
             ui.spacing_mut().item_spacing.y = 8.0;
 
+            // Bar kontrol tersemat di atas daftar: kotak cari modern + tombol tonal sejajar (36 px)
+            let all_sel = state.selected_playlist_ids.len() == playlist.available_count
+                && playlist.available_count > 0;
+            let toggle_lbl = if all_sel {
+                "Lepas semua"
+            } else {
+                "Pilih semua"
+            };
+            let toggle_w = ui
+                .painter()
+                .layout_no_wrap(
+                    toggle_lbl.to_string(),
+                    FontId::proportional(12.5),
+                    text_primary,
+                )
+                .size()
+                .x
+                + 24.0;
+            let search_w = (card_inner_w - toggle_w - 8.0).max(120.0);
+
             ui.horizontal(|ui| {
-                let sw = (ui.available_width() - 104.0).max(120.0);
-                ui.add(
-                    TextEdit::singleline(&mut state.playlist_filter)
-                        .hint_text("Cari video...")
-                        .desired_width(sw),
-                );
-                let all_sel = state.selected_playlist_ids.len() == playlist.available_count
-                    && playlist.available_count > 0;
-                let lbl = if all_sel { "Batal" } else { "Semua" };
-                if android_dl_choice_chip(
+                ui.spacing_mut().item_spacing.x = 8.0;
+                paint_modern_search_field(
                     ui,
-                    lbl,
-                    all_sel,
-                    tonal_bg,
-                    chip_active_bg,
-                    chip_active_border,
+                    "simpan_playlist_search_input",
+                    &mut state.playlist_filter,
+                    "Cari video...",
+                    search_w,
+                    accent,
                     text_primary,
                     text_secondary,
+                );
+
+                if paint_modern_tonal_toggle(
+                    ui,
+                    toggle_lbl,
+                    !all_sel,
+                    tonal_bg,
+                    tonal_pressed,
+                    text_primary,
                 )
                 .clicked()
                 {
@@ -1959,55 +2052,90 @@ fn show_android_playlist_sheet_body(
                 }
             });
 
+            let (drect, _) = ui.allocate_exact_size(vec2(card_inner_w, 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(drect, CornerRadius::ZERO, divider_col);
+
             let needle = state.playlist_filter.trim().to_lowercase();
-            let mut shown = 0usize;
-            for entry in &playlist.entries {
-                if !needle.is_empty() && !entry.title.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                if shown > 0 {
-                    let (drect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(drect, CornerRadius::ZERO, divider_col);
-                }
-                shown += 1;
-                let mut checked = state.selected_playlist_ids.contains(&entry.id);
-                ui.horizontal(|ui| {
-                    let cb = ui.add_enabled(
-                        entry.is_available,
-                        egui::Checkbox::without_text(&mut checked),
-                    );
-                    if cb.changed() {
-                        if checked {
-                            state.selected_playlist_ids.insert(entry.id.clone());
+            android_smooth_scroll_vertical(
+                ui,
+                "simpan_playlist_entries_scroll",
+                Some(list_max_h),
+                [false, true],
+                Some(group_bg),
+                |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut shown = 0usize;
+                    for entry in &playlist.entries {
+                        if !needle.is_empty() && !entry.title.to_lowercase().contains(&needle) {
+                            continue;
+                        }
+                        if shown > 0 {
+                            let (dr, _) =
+                                ui.allocate_exact_size(vec2(card_inner_w, 1.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    pos2(dr.left() + 36.0, dr.top()),
+                                    pos2(dr.right() - 4.0, dr.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                divider_col,
+                            );
+                        }
+                        shown += 1;
+                        let checked =
+                            entry.is_available && state.selected_playlist_ids.contains(&entry.id);
+                        let dur_tag = if entry.is_available {
+                            format_duration(entry.duration_seconds)
                         } else {
-                            state.selected_playlist_ids.remove(&entry.id);
+                            Some("Tidak tersedia".to_string())
+                        };
+                        let label = format!("{}. {}", entry.index, entry.title);
+                        if paint_modern_selectable_item_row(
+                            ui,
+                            card_inner_w,
+                            checked,
+                            entry.is_available,
+                            &label,
+                            dur_tag.as_deref(),
+                            accent,
+                            text_primary,
+                            text_secondary,
+                        )
+                        .clicked()
+                            && entry.is_available
+                        {
+                            if checked {
+                                state.selected_playlist_ids.remove(&entry.id);
+                            } else {
+                                state.selected_playlist_ids.insert(entry.id.clone());
+                            }
                         }
                     }
-                    let col = if entry.is_available {
-                        text_primary
-                    } else {
-                        text_secondary
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}. {}", entry.index, entry.title))
-                                .size(13.0)
-                                .color(col),
-                        )
-                        .truncate(),
-                    );
-                });
-            }
+
+                    if shown == 0 {
+                        ui.add_space(18.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Tidak ada video yang cocok")
+                                    .size(13.0)
+                                    .color(text_secondary),
+                            );
+                        });
+                        ui.add_space(18.0);
+                    }
+                },
+            );
         });
 
+    // Kartu Kualitas & Paralel selalu terlihat langsung di bawah daftar tanpa perlu menggulir
     Frame::NONE
         .fill(group_bg)
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_width((inner_w - 24.0).max(200.0));
+            ui.set_width(card_inner_w);
             ui.spacing_mut().item_spacing.y = 10.0;
 
             ui.label(
@@ -2036,8 +2164,7 @@ fn show_android_playlist_sheet_body(
                 }
             });
 
-            let (drect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            let (drect, _) = ui.allocate_exact_size(vec2(card_inner_w, 1.0), Sense::hover());
             ui.painter()
                 .rect_filled(drect, CornerRadius::ZERO, divider_col);
 
@@ -2112,6 +2239,294 @@ fn show_android_playlist_sheet_body(
                 });
             });
         });
+}
+
+/// Kotak pencarian kapsul gelap modern (36 px, ikon kaca pembesar, tombol hapus cepat, bingkai fokus cyan).
+#[allow(clippy::too_many_arguments)]
+fn paint_modern_search_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    query: &mut String,
+    hint: &str,
+    width: f32,
+    accent: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+) {
+    let field_h = 36.0_f32;
+    let field_bg = Color32::from_rgb(0x13, 0x16, 0x1C);
+    let idle_border = Color32::from_rgb(0x2E, 0x35, 0x45);
+    let hover_border = Color32::from_rgb(0x3F, 0x48, 0x5C);
+    let input_id = ui.make_persistent_id(id_salt);
+    let is_focused = ui.ctx().memory(|m| m.has_focus(input_id));
+
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(vec2(width, field_h), Sense::click());
+    let outer_resp = outer_resp.on_hover_cursor(CursorIcon::Text);
+    if outer_resp.clicked() {
+        ui.ctx().memory_mut(|m| m.request_focus(input_id));
+    }
+    let hovered = outer_resp.hovered() || ui.rect_contains_pointer(outer_rect);
+    let border_col = if is_focused {
+        accent
+    } else if hovered {
+        hover_border
+    } else {
+        idle_border
+    };
+    ui.painter().rect(
+        outer_rect,
+        CornerRadius::same(11),
+        field_bg,
+        Stroke::new(if is_focused { 1.3_f32 } else { 1.0_f32 }, border_col),
+        StrokeKind::Inside,
+    );
+
+    // Ikon kaca pembesar di kiri
+    let search_icon_rect = Rect::from_center_size(
+        pos2(outer_rect.left() + 18.0, outer_rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    paint_icon(
+        ui.painter(),
+        search_icon_rect,
+        IconKind::Search,
+        if is_focused { accent } else { text_secondary },
+    );
+
+    let has_text = !query.is_empty();
+    let clear_reserve = if has_text { 30.0 } else { 10.0 };
+    let text_rect = Rect::from_min_max(
+        pos2(outer_rect.left() + 32.0, outer_rect.top() + 2.0),
+        pos2(
+            (outer_rect.right() - clear_reserve).max(outer_rect.left() + 48.0),
+            outer_rect.bottom() - 2.0,
+        ),
+    );
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child_ui.add(
+        TextEdit::singleline(query)
+            .id(input_id)
+            .frame(false)
+            .font(FontId::proportional(13.5))
+            .text_color(text_primary)
+            .hint_text(
+                RichText::new(hint)
+                    .size(13.5)
+                    .color(Color32::from_rgb(0x7D, 0x86, 0x96)),
+            )
+            .desired_width(text_rect.width()),
+    );
+
+    if has_text {
+        let clear_rect = Rect::from_center_size(
+            pos2(outer_rect.right() - 16.0, outer_rect.center().y),
+            vec2(24.0, 24.0),
+        );
+        let clear_resp = ui
+            .interact(clear_rect, input_id.with("clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Hapus pencarian");
+        if ui.is_rect_visible(clear_rect) {
+            if clear_resp.hovered() || clear_resp.is_pointer_button_down_on() {
+                ui.painter().circle_filled(
+                    clear_rect.center(),
+                    10.5,
+                    Color32::from_rgb(0x28, 0x2F, 0x3D),
+                );
+            }
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(clear_rect.center(), vec2(11.0, 11.0)),
+                IconKind::Close,
+                if clear_resp.hovered() {
+                    text_primary
+                } else {
+                    text_secondary
+                },
+            );
+        }
+        if clear_resp.clicked() {
+            query.clear();
+        }
+    }
+}
+
+/// Tombol aksi tonal sejajar (36 px) untuk `Lepas semua` / `Pilih semua` tanpa bingkai ungu rancu.
+fn paint_modern_tonal_toggle(
+    ui: &mut Ui,
+    label: &str,
+    invite_accent: bool,
+    tonal_bg: Color32,
+    tonal_pressed: Color32,
+    text_primary: Color32,
+) -> egui::Response {
+    let fg = if invite_accent {
+        Color32::from_rgb(0x22, 0xD3, 0xEE)
+    } else {
+        Color32::from_rgb(0xD1, 0xD5, 0xDB)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 36.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            tonal_pressed
+        } else if resp.hovered() {
+            Color32::from_rgb(0x2E, 0x35, 0x44)
+        } else {
+            tonal_bg
+        };
+        let border = if resp.hovered() {
+            Color32::from_rgb(0x42, 0x4B, 0x5E)
+        } else {
+            Color32::from_rgb(0x32, 0x39, 0x49)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(11),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            if resp.hovered() && !invite_accent {
+                text_primary
+            } else {
+                fg
+            },
+        );
+    }
+    resp
+}
+
+/// Baris daftar media Playlist/Carousel modern dengan kotak centang cyan (18×18 px) dan durasi di kanan.
+#[allow(clippy::too_many_arguments)]
+fn paint_modern_selectable_item_row(
+    ui: &mut Ui,
+    width: f32,
+    checked: bool,
+    enabled: bool,
+    title: &str,
+    right_tag: Option<&str>,
+    accent: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 40.0), sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+
+    if ui.is_rect_visible(rect) {
+        if enabled && (resp.is_pointer_button_down_on() || resp.hovered()) {
+            let hover_fill = if resp.is_pointer_button_down_on() {
+                Color32::from_rgb(0x2B, 0x31, 0x40)
+            } else {
+                Color32::from_rgb(0x24, 0x29, 0x35)
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(9), hover_fill);
+        }
+
+        // Kotak centang modern (18×18 px, sudut membulat 5 px, seragam dengan galeri foto)
+        let box_rect =
+            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(18.0, 18.0));
+        if checked && enabled {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(5), accent);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(box_rect.center(), vec2(12.0, 12.0)),
+                IconKind::Check,
+                Color32::from_rgb(0x06, 0x13, 0x17),
+            );
+        } else {
+            let rim = if enabled {
+                if resp.hovered() {
+                    Color32::from_rgb(0x7B, 0x86, 0x9B)
+                } else {
+                    Color32::from_rgb(0x52, 0x5B, 0x6D)
+                }
+            } else {
+                Color32::from_rgb(0x37, 0x3E, 0x4D)
+            };
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.5_f32, rim),
+                StrokeKind::Inside,
+            );
+        }
+
+        let tag_reserve = match right_tag {
+            Some(t) if t.len() > 8 => 96.0,
+            Some(_) => 54.0,
+            None => 10.0,
+        };
+        let title_col = if !enabled {
+            Color32::from_rgb(0x6B, 0x72, 0x80)
+        } else if checked {
+            text_primary
+        } else {
+            Color32::from_rgb(0x9C, 0xA3, 0xAF)
+        };
+        let text_left = rect.left() + 36.0;
+        let text_right = (rect.right() - tag_reserve).max(text_left + 48.0);
+        let clip = Rect::from_min_max(pos2(text_left, rect.top()), pos2(text_right, rect.bottom()));
+        let mut job = egui::text::LayoutJob::single_section(
+            title.to_string(),
+            egui::TextFormat {
+                font_id: FontId::proportional(13.2),
+                color: title_col,
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (text_right - text_left).max(40.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.painter().layout_job(job);
+        ui.painter().with_clip_rect(clip).galley(
+            pos2(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            title_col,
+        );
+
+        if let Some(tag) = right_tag {
+            ui.painter().text(
+                pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                tag,
+                FontId::proportional(12.0),
+                if enabled {
+                    text_secondary
+                } else {
+                    Color32::from_rgb(0x6B, 0x72, 0x80)
+                },
+            );
+        }
+    }
+
+    resp.on_hover_text(title)
 }
 
 #[allow(clippy::too_many_arguments)]
