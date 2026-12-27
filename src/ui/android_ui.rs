@@ -565,8 +565,6 @@ struct SmoothScrollState {
     last_pos: Pos2,
     last_move_time: f64,
     last_frame_time: f64,
-    indicator_alpha: f32,
-    indicator_hold_until: f64,
 }
 
 impl Default for SmoothScrollState {
@@ -582,8 +580,6 @@ impl Default for SmoothScrollState {
             last_pos: Pos2::ZERO,
             last_move_time: 0.0,
             last_frame_time: 0.0,
-            indicator_alpha: 0.0,
-            indicator_hold_until: 0.0,
         }
     }
 }
@@ -634,7 +630,6 @@ fn update_smooth_scroll_physics(
         state.tracking_press = false;
         state.dragging = false;
         state.vel = 0.0;
-        state.indicator_alpha = 0.0;
     }
     state.last_frame_time = now;
 
@@ -682,7 +677,6 @@ fn update_smooth_scroll_physics(
                 } else if now - state.last_move_time > 0.055 {
                     state.vel *= 0.35;
                 }
-                state.indicator_hold_until = now + 0.45;
                 ctx.request_repaint();
             }
 
@@ -695,7 +689,6 @@ fn update_smooth_scroll_physics(
             if (now - state.last_move_time) > 0.085 || state.vel.abs() < 65.0 {
                 state.vel = 0.0;
             } else {
-                state.indicator_hold_until = now + 0.55;
                 ctx.request_repaint();
             }
         }
@@ -707,29 +700,13 @@ fn update_smooth_scroll_physics(
         state.offset = next_offset;
         state.vel = next_vel;
         if state.vel.abs() > 0.0 {
-            state.indicator_hold_until = now + 0.45;
             ctx.request_repaint();
         }
     }
-
-    let want_indicator = is_vertical
-        && state.max_offset > 1.0
-        && (state.dragging || state.vel.abs() > 0.0 || now < state.indicator_hold_until);
-    let target_alpha = if want_indicator { 1.0 } else { 0.0 };
-    let alpha_diff = target_alpha - state.indicator_alpha;
-    if alpha_diff.abs() <= 0.01 {
-        state.indicator_alpha = target_alpha;
-    } else {
-        let rate = if want_indicator { 16.0 } else { 9.0 };
-        state.indicator_alpha =
-            (state.indicator_alpha + alpha_diff * (1.0 - (-dt * rate).exp())).clamp(0.0, 1.0);
-        ctx.request_repaint();
-    }
 }
 
-/// Kontainer gulir vertikal modern khusus Android: 1:1 mengikuti jari di atas tombol/kartu,
-/// momentum kinetik eksponensial 60 FPS tanpa rem kaku, dan indikator pil tipis 3 dp yang
-/// memudar otomatis tanpa rel scrollbar desktop jadul.
+/// Kontainer gulir vertikal modern khusus Android: 1:1 mengikuti jari di atas tombol/kartu
+/// dengan momentum kinetik eksponensial 60 FPS tanpa garis scrollbar visual.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn android_smooth_scroll_vertical<R>(
     ui: &mut Ui,
@@ -809,31 +786,6 @@ pub fn android_smooth_scroll_vertical<R>(
     state.viewport_rect = out.inner_rect;
     state.max_offset = (content_h - viewport_h).max(0.0);
     state.offset = out.state.offset.y.clamp(0.0, state.max_offset);
-
-    // Gambar indikator gulir pil tipis modern 3 dp di clip rect terisolasi agar pergerakan pil
-    // tidak pernah menodai primitif bingkai Bottom Sheet induk.
-    if state.max_offset > 1.0 && state.indicator_alpha > 0.02 {
-        let track_pad = 6.0_f32;
-        let track_top = out.inner_rect.top() + track_pad;
-        let track_h = (viewport_h - track_pad * 2.0).max(24.0);
-        let thumb_h = ((viewport_h / content_h) * track_h).clamp(28.0, track_h);
-        let frac = (state.offset / state.max_offset).clamp(0.0, 1.0);
-        let thumb_y = track_top + (track_h - thumb_h) * frac;
-        let pill_rect = Rect::from_min_size(
-            pos2(out.inner_rect.right() - 5.5, thumb_y),
-            vec2(3.0, thumb_h),
-        );
-        let pill_clip = Rect::from_min_max(
-            pos2(out.inner_rect.right() - 8.0, out.inner_rect.top()),
-            pos2(out.inner_rect.right(), out.inner_rect.bottom()),
-        );
-        let alpha = (118.0 * state.indicator_alpha).round() as u8;
-        ui.painter().with_clip_rect(pill_clip).rect_filled(
-            pill_rect,
-            CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(0xC8, 0xD1, 0xE0, alpha),
-        );
-    }
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, state));
     out.inner
@@ -966,11 +918,6 @@ pub fn show_android_stage(
             // Banner kesalahan (jika ada) mengambang rapi di atas bilah input
             if let Some(err_text) = props.url_error {
                 show_android_error_banner(ui, &colors, panel_w, err_text, &mut toolbar_action);
-            }
-
-            // Indikator loading jelas saat memeriksa tautan sementara daftar unduhan sedang tampil
-            if props.is_inspecting && !props.tasks.is_empty() {
-                show_android_loading_banner(ui, &colors);
             }
 
             // Bilah Composer utama selalu terbuka tetap (bersih: input + Tempel + Unduh)
@@ -1980,32 +1927,6 @@ fn show_android_error_banner(
                 {
                     *toolbar_action = ToolbarAction::DismissError;
                 }
-            });
-        });
-}
-
-/// Banner status loading ringan saat tautan baru diperiksa sementara daftar unduhan tampil.
-fn show_android_loading_banner(ui: &mut Ui, colors: &AndroidColors) {
-    Frame::NONE
-        .fill(colors.card_bg)
-        .stroke(Stroke::new(1.0_f32, colors.accent))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let (spin_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                let angle = (ui.ctx().input(|i| i.time) * 5.0) as f32;
-                paint_refresh_icon(ui.painter(), spin_rect, colors.accent_text, angle);
-                ui.ctx().request_repaint();
-
-                ui.label(
-                    RichText::new("Memeriksa tautan video...")
-                        .size(13.5)
-                        .strong()
-                        .color(colors.text_primary),
-                );
             });
         });
 }
