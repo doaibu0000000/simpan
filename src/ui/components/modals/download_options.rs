@@ -18,7 +18,7 @@ use egui::{Area, Color32, Order};
 use egui::{ComboBox, Modal, ScrollArea};
 
 use crate::core::engine::carousel::CarouselMediaItem;
-use crate::core::engine::fast_download::FastDownloadPlan;
+use crate::core::engine::fast_download::{AlbumPhotoItem, FastDownloadMode, FastDownloadPlan};
 use crate::core::engine::formats::{
     build_structured_quality_catalog, QualityPresetOption, StructuredQualityCatalog,
 };
@@ -32,6 +32,8 @@ use crate::core::platform::ParsedPlatformUrl;
 use crate::ui::android_ui::{
     android_safe_bottom, android_smooth_scroll_horizontal, android_smooth_scroll_vertical,
 };
+#[cfg(target_os = "android")]
+use crate::ui::icons::paint_refresh_icon;
 #[cfg(not(target_os = "android"))]
 use crate::ui::icons::{close_circle_button, primary_action_button, secondary_button};
 use crate::ui::icons::{paint_icon, IconKind};
@@ -154,6 +156,8 @@ pub struct DownloadOptionsState {
     selected: Option<SelectedOptionKey>,
     selected_photo_indexes: HashSet<usize>,
     preview_photo_index: Option<usize>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    last_loaded_thumb_url: Option<String>,
     show_extra_subtitles: bool,
     subtitle_filter: String,
     subtitle_mode: SubtitleDownloadMode,
@@ -179,6 +183,7 @@ impl Default for DownloadOptionsState {
             selected: None,
             selected_photo_indexes: HashSet::new(),
             preview_photo_index: None,
+            last_loaded_thumb_url: None,
             show_extra_subtitles: false,
             subtitle_filter: String::new(),
             subtitle_mode: SubtitleDownloadMode::None,
@@ -218,6 +223,7 @@ impl DownloadOptionsState {
                 .iter()
                 .all(|v| v.quality_tag.as_deref() == Some("Foto"));
         self.selected_photo_indexes.clear();
+        self.last_loaded_thumb_url = None;
         if is_multi_photo {
             self.selected_photo_indexes.insert(0);
             self.preview_photo_index = Some(0);
@@ -261,6 +267,7 @@ impl DownloadOptionsState {
         self.presets.clear();
         self.carousel_items.clear();
         self.playlist = Some(playlist);
+        self.last_loaded_thumb_url = None;
         self.parsed_url = parsed_url;
         self.is_loading_playlist = false;
         self.multi_preset = MultiPresetKey::Best;
@@ -407,6 +414,57 @@ impl DownloadOptionsState {
             .into_iter()
             .filter_map(|idx| self.build_choice_for_key(SelectedOptionKey::Video(idx)))
             .collect()
+    }
+
+    /// Membungkus beberapa foto slide terpilih menjadi 1 pilihan album tunggal (`PhotoAlbum`)
+    /// sehingga di beranda cukup muncul 1 kartu rapi sambil seluruh slide diunduh paralel.
+    pub fn build_album_photo_choice(&self) -> Option<SingleFormatChoice> {
+        let choices = self.build_selected_photo_choices();
+        if choices.len() <= 1 {
+            return choices.into_iter().next();
+        }
+
+        let count = choices.len();
+        let first_thumb = choices.iter().find_map(|c| c.thumbnail_url.clone());
+        let first_preset = choices[0].preset.clone();
+        let mut album_items = Vec::with_capacity(count);
+        for choice in &choices {
+            if let Some(plan) = choice.direct_plan.as_ref() {
+                if let FastDownloadMode::SingleStream { stream, output_ext } = &plan.mode {
+                    album_items.push(AlbumPhotoItem {
+                        stream: stream.clone(),
+                        filename_stem: plan.filename_stem.clone(),
+                        output_ext: output_ext.clone(),
+                    });
+                }
+            }
+        }
+
+        if album_items.len() != count {
+            return None;
+        }
+
+        let album_stem = self
+            .media
+            .as_ref()
+            .map(|m| m.title.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Album Foto".to_string());
+
+        Some(SingleFormatChoice {
+            preset: first_preset,
+            subtitle_mode: SubtitleDownloadMode::None,
+            subtitle_lang: None,
+            include_auto_subtitles: false,
+            custom_filename_stem: None,
+            file_ext: Some("jpg".to_string()),
+            format_display: Some(format!("{count} foto")),
+            thumbnail_url: first_thumb,
+            direct_plan: Some(FastDownloadPlan {
+                filename_stem: album_stem,
+                mode: FastDownloadMode::PhotoAlbum { items: album_items },
+            }),
+        })
     }
 
     fn resolve_photo_slide_url(&self, idx: usize) -> Option<&str> {
@@ -718,6 +776,39 @@ pub fn show_download_options_modal(
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
 
+                        // Prefetch paralel otomatis slide terdekat lewat pool HTTP Keep-Alive bersama
+                        // agar berpindah antar foto di modal langsung terasa instan (0 ms).
+                        if state.is_multi_photo_mode() {
+                            let total = state.catalog.videos.len();
+                            let center = state.preview_photo_index.unwrap_or(0).min(total - 1);
+                            let mut ordered_urls: Vec<&str> = Vec::with_capacity(total.min(18));
+                            if let Some(u) = state.resolve_photo_slide_url(center) {
+                                ordered_urls.push(u);
+                            }
+                            for dist in 1..total {
+                                if ordered_urls.len() >= 18 {
+                                    break;
+                                }
+                                if center + dist < total {
+                                    if let Some(u) = state.resolve_photo_slide_url(center + dist) {
+                                        ordered_urls.push(u);
+                                    }
+                                }
+                                if dist <= center && ordered_urls.len() < 18 {
+                                    if let Some(u) = state.resolve_photo_slide_url(center - dist) {
+                                        ordered_urls.push(u);
+                                    }
+                                }
+                            }
+                            thumbnails.prefetch_urls(
+                                &ordered_urls,
+                                6,
+                                proxy_url,
+                                runtime,
+                                ui.ctx(),
+                            );
+                        }
+
                         let selected_photo_url = if state.is_multi_photo_mode() {
                             state
                                 .preview_photo_index
@@ -752,17 +843,32 @@ pub fn show_download_options_modal(
                                 .find(|f| f.vcodec.as_deref() == Some("image"))
                                 .and_then(|f| f.stream_url.as_deref())
                         });
+
+                        let mut is_switching_slide = false;
                         let mut loaded_tex = thumb_url
                             .and_then(|url| {
                                 thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx())
                             })
                             .map(|h| (h.id(), h.size()));
-                        if loaded_tex.is_none() {
-                            if let Some(url) = fallback_slide_url.filter(|u| Some(*u) != thumb_url)
-                            {
-                                loaded_tex = thumbnails
-                                    .get_or_request(url, proxy_url, runtime, ui.ctx())
-                                    .map(|h| (h.id(), h.size()));
+                        if loaded_tex.is_some() {
+                            if let Some(u) = thumb_url {
+                                state.last_loaded_thumb_url = Some(u.to_string());
+                            }
+                        } else {
+                            is_switching_slide =
+                                thumb_url.is_some_and(|u| thumbnails.is_in_flight(u));
+                            if let Some(prev_url) = state.last_loaded_thumb_url.as_deref() {
+                                loaded_tex =
+                                    thumbnails.get_cached(prev_url).map(|h| (h.id(), h.size()));
+                            }
+                            if loaded_tex.is_none() {
+                                if let Some(url) =
+                                    fallback_slide_url.filter(|u| Some(*u) != thumb_url)
+                                {
+                                    loaded_tex = thumbnails
+                                        .get_or_request(url, proxy_url, runtime, ui.ctx())
+                                        .map(|h| (h.id(), h.size()));
+                                }
                             }
                         }
 
@@ -784,14 +890,25 @@ pub fn show_download_options_modal(
 
                         if let Some((tex_id, tex_size)) = loaded_tex {
                             let uv = cover_uv_rect(tex_size, thumb_w, thumb_h);
+                            let tint = if is_switching_slide {
+                                Color32::from_white_alpha(150)
+                            } else {
+                                Color32::WHITE
+                            };
                             ui.painter().add(egui::Shape::Rect(
-                                RectShape::filled(
-                                    thumb_rect,
-                                    CornerRadius::same(10),
-                                    Color32::WHITE,
-                                )
-                                .with_texture(tex_id, uv),
+                                RectShape::filled(thumb_rect, CornerRadius::same(10), tint)
+                                    .with_texture(tex_id, uv),
                             ));
+                            if is_switching_slide {
+                                let angle = (ui.ctx().input(|i| i.time) * 5.2) as f32;
+                                paint_refresh_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(thumb_rect.center(), vec2(16.0, 16.0)),
+                                    accent,
+                                    angle,
+                                );
+                                ui.ctx().request_repaint();
+                            }
                         } else {
                             paint_icon(
                                 ui.painter(),
@@ -1172,14 +1289,20 @@ pub fn show_download_options_modal(
                                     preset: state.multi_preset.to_preset(),
                                 };
                             } else if is_multi_photo && !other_selected {
-                                let mut choices = state.build_selected_photo_choices();
-                                if choices.len() == 1 {
-                                    if let Some(only) = choices.pop() {
-                                        action =
-                                            DownloadOptionsAction::SelectSingle(Box::new(only));
+                                if let Some(album_or_single) = state.build_album_photo_choice() {
+                                    action = DownloadOptionsAction::SelectSingle(Box::new(
+                                        album_or_single,
+                                    ));
+                                } else {
+                                    let mut choices = state.build_selected_photo_choices();
+                                    if choices.len() == 1 {
+                                        if let Some(only) = choices.pop() {
+                                            action =
+                                                DownloadOptionsAction::SelectSingle(Box::new(only));
+                                        }
+                                    } else if !choices.is_empty() {
+                                        action = DownloadOptionsAction::SelectMultiple(choices);
                                     }
-                                } else if !choices.is_empty() {
-                                    action = DownloadOptionsAction::SelectMultiple(choices);
                                 }
                             } else if let Some(choice) =
                                 state.selected.and_then(|k| state.build_choice_for_key(k))
@@ -3545,6 +3668,24 @@ mod tests {
             all[3].thumbnail_url.as_deref(),
             Some("https://cdn.example/slide_4.jpg")
         );
+
+        // Bundel album 1 kartu untuk 4 slide terpilih
+        let album = state
+            .build_album_photo_choice()
+            .expect("album 4 slide harus terbentuk menjadi 1 tugas");
+        assert_eq!(album.format_display.as_deref(), Some("4 foto"));
+        assert_eq!(
+            album.thumbnail_url.as_deref(),
+            Some("https://cdn.example/slide_1.jpg")
+        );
+        match album.direct_plan.expect("direct_plan album").mode {
+            FastDownloadMode::PhotoAlbum { items } => {
+                assert_eq!(items.len(), 4);
+                assert!(items[0].filename_stem.ends_with("- Slide 01"));
+                assert!(items[3].filename_stem.ends_with("- Slide 04"));
+            }
+            other => panic!("Harus FastDownloadMode::PhotoAlbum, dapat {other:?}"),
+        }
 
         // Ketuk Pilih 1 -> kembali ke 1 foto (slide terakhir yang dipratinjau: index 2)
         state.toggle_select_all_photos();

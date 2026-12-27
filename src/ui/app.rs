@@ -26,6 +26,7 @@ use crate::core::engine::updater::{
 };
 use crate::core::engine::youtube_fast::{prewarm_youtube_connection, release_idle_youtube_pools};
 use crate::core::filesystem::default_os_download_dir;
+use crate::core::http::release_idle_thumbnail_pool;
 use crate::core::models::{
     DownloadProgress, DownloadQualityPreset, DownloadStatus, DownloadTask, FormatOption, MediaKind,
     Platform,
@@ -1951,6 +1952,7 @@ impl SimpanApp {
         release_idle_download_pools();
         release_idle_youtube_pools();
         release_idle_social_pools();
+        release_idle_thumbnail_pool();
         self.hydration_channels.clear();
         self.hydration_channels.shrink_to_fit();
         self.postprocessors.clear();
@@ -1974,9 +1976,18 @@ impl SimpanApp {
                     keep.insert(url.trim().to_string());
                 }
             }
-            if let Some(m) = self.download_options.media.as_ref() {
-                if let Some(url) = m.thumbnail_url.as_deref() {
-                    keep.insert(url.trim().to_string());
+            if self.download_options.open {
+                if let Some(m) = self.download_options.media.as_ref() {
+                    if let Some(url) = m.thumbnail_url.as_deref() {
+                        keep.insert(url.trim().to_string());
+                    }
+                    for fmt in &m.formats {
+                        if fmt.vcodec.as_deref() == Some("image") {
+                            if let Some(url) = fmt.stream_url.as_deref() {
+                                keep.insert(url.trim().to_string());
+                            }
+                        }
+                    }
                 }
             }
             self.thumbnails.retain_urls(&keep)

@@ -207,10 +207,18 @@ pub struct DirectStreamSource {
     pub extension: String,
 }
 
+/// Satu berkas foto di dalam rencana unduhan album multi-slide (`FastDownloadMode::PhotoAlbum`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumPhotoItem {
+    pub stream: DirectStreamSource,
+    pub filename_stem: String,
+    pub output_ext: String,
+}
+
 /// Mode eksekusi mesin unduhan cepat murni Rust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastDownloadMode {
-    /// Satu berkas langsung (MP4 muxed, M4A asli, TikTok/IG/X/FB MP4) — rename atomik tanpa FFmpeg.
+    /// Satu berkas langsung (MP4 muxed, M4A asli, TikTok/IG/X/FB MP4), rename atomik tanpa FFmpeg.
     SingleStream {
         stream: DirectStreamSource,
         output_ext: String,
@@ -229,6 +237,8 @@ pub enum FastDownloadMode {
         title: Option<String>,
         artist: Option<String>,
     },
+    /// Beberapa foto slide diunduh paralel sekaligus dalam 1 tugas tunggal (1 kartu album di UI).
+    PhotoAlbum { items: Vec<AlbumPhotoItem> },
 }
 
 /// Rencana unduhan langsung yang dipasang pada `DownloadCommandOptions` bila URL stream tersedia.
@@ -496,7 +506,7 @@ pub async fn run_fast_download(
     let _ = ffmpeg_location;
     #[cfg(not(target_os = "android"))]
     let ffmpeg_exe = match &plan.mode {
-        FastDownloadMode::SingleStream { .. } => None,
+        FastDownloadMode::SingleStream { .. } | FastDownloadMode::PhotoAlbum { .. } => None,
         FastDownloadMode::DualStreamRemux { .. } | FastDownloadMode::AudioTranscode { .. } => {
             let Some(ff) = ffmpeg_location else {
                 return Err(FastDownloadError::FallbackToYtDlp(
@@ -511,6 +521,10 @@ pub async fn run_fast_download(
         FastDownloadMode::SingleStream { output_ext, .. }
         | FastDownloadMode::DualStreamRemux { output_ext, .. }
         | FastDownloadMode::AudioTranscode { output_ext, .. } => output_ext.as_str(),
+        FastDownloadMode::PhotoAlbum { items } => items
+            .first()
+            .map(|item| item.output_ext.as_str())
+            .unwrap_or("jpg"),
     };
 
     let clean_stem = sanitize_filename_stem(&plan.filename_stem);
@@ -528,7 +542,16 @@ pub async fn run_fast_download(
             .unwrap_or(0)
             .saturating_add(audio.filesize_bytes.unwrap_or(0)),
         FastDownloadMode::AudioTranscode { audio, .. } => audio.filesize_bytes.unwrap_or(0),
+        FastDownloadMode::PhotoAlbum { items } => {
+            items.iter().filter_map(|i| i.stream.filesize_bytes).sum()
+        }
     }));
+    let album_slide_milli: Option<Arc<Vec<AtomicU64>>> = match &plan.mode {
+        FastDownloadMode::PhotoAlbum { items } if !items.is_empty() => Some(Arc::new(
+            (0..items.len()).map(|_| AtomicU64::new(0)).collect(),
+        )),
+        _ => None,
+    };
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let rate_limiter =
         parse_rate_limit_bytes_per_sec(rate_limit).map(|bps| Arc::new(SharedRateLimiter::new(bps)));
@@ -550,6 +573,7 @@ pub async fn run_fast_download(
     let progress_task = {
         let dl_counter = Arc::clone(&downloaded_bytes);
         let tot_counter = Arc::clone(&total_bytes_shared);
+        let slide_milli = album_slide_milli.clone();
         let done_flag = Arc::clone(&progress_done);
         let cancel_f = Arc::clone(&cancel_flag);
         let wake = Arc::clone(&first_byte_wake);
@@ -600,7 +624,18 @@ pub async fn run_fast_download(
                 };
                 let speed_bps = (effective_speed > 1.0).then_some(effective_speed.round() as u64);
 
-                let (percent, total_opt, eta_opt) = if tot > 0 {
+                let (percent, total_opt, eta_opt) = if let Some(ref slides) = slide_milli {
+                    let sum_milli: u64 = slides.iter().map(|a| a.load(Ordering::Relaxed)).sum();
+                    let pct = ((sum_milli as f64) / (slides.len() as f64 * 10.0)).clamp(0.0, 99.9);
+                    let est_total = if tot > 0 { Some(tot) } else { None };
+                    let eta = if (5.0..99.9).contains(&pct) {
+                        let rem_sec = (elapsed * (100.0 - pct) / pct).ceil() as u64;
+                        Some(rem_sec)
+                    } else {
+                        None
+                    };
+                    (pct, est_total, eta)
+                } else if tot > 0 {
                     let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 99.9);
                     let remaining = tot.saturating_sub(dl);
                     let eta = speed_bps.filter(|&s| s > 0).map(|s| remaining.div_ceil(s));
@@ -919,6 +954,29 @@ pub async fn run_fast_download(
                 Err(e) => Err(e),
             }
         }
+        FastDownloadMode::PhotoAlbum { items } => {
+            let slides_arc = album_slide_milli
+                .clone()
+                .unwrap_or_else(|| Arc::new(Vec::new()));
+            let album_fut = download_photo_album_parallel(
+                items.clone(),
+                out_dir_path.to_path_buf(),
+                safe_task_tag.clone(),
+                proxy_owned.clone(),
+                Arc::clone(&downloaded_bytes),
+                Arc::clone(&total_bytes_shared),
+                slides_arc,
+                Arc::clone(&cancel_flag),
+                rate_limiter.clone(),
+                Arc::clone(&first_byte_notified),
+                Arc::clone(&first_byte_wake),
+            );
+            let res = drive_with_progress(album_fut, &mut progress_rx, sink).await;
+            progress_done.store(true, Ordering::Relaxed);
+            first_byte_wake.notify_waiters();
+            let _ = progress_ticker.await;
+            res
+        }
     };
 
     if let Some(watcher) = cancel_watcher {
@@ -975,6 +1033,317 @@ fn finalize_downloaded_artifact(
                 ))
             })
     }
+}
+
+/// Mengunduh beberapa foto slide secara paralel (hingga 6 worker Keep-Alive serentak) dalam
+/// 1 tugas tunggal sehingga beranda tetap bersih 1 kartu album dan seluruh slide selesai sangat cepat.
+#[allow(clippy::too_many_arguments)]
+async fn download_photo_album_parallel(
+    items: Vec<AlbumPhotoItem>,
+    out_dir_path: PathBuf,
+    safe_task_tag: String,
+    proxy_url: Option<String>,
+    downloaded_bytes: Arc<AtomicU64>,
+    total_bytes_shared: Arc<AtomicU64>,
+    slide_milli: Arc<Vec<AtomicU64>>,
+    cancel_flag: Arc<AtomicBool>,
+    rate_limiter: Option<Arc<SharedRateLimiter>>,
+    first_byte_notified: Arc<AtomicBool>,
+    first_byte_wake: Arc<Notify>,
+) -> Result<(String, u64), FastDownloadError> {
+    if items.is_empty() {
+        return Err(FastDownloadError::FallbackToYtDlp(
+            "Daftar foto album kosong.".to_string(),
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let total_items = items.len();
+        let worker_count = total_items.min(6);
+        let agent = shared_download_agent(proxy_url.as_deref());
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        type AlbumSlideSlot = Option<(String, u64)>;
+        let results: Arc<Mutex<Vec<AlbumSlideSlot>>> =
+            Arc::new(Mutex::new(vec![None; total_items]));
+        let first_err: Arc<Mutex<Option<FastDownloadError>>> = Arc::new(Mutex::new(None));
+        let items_arc = Arc::new(items);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let agent = agent.clone();
+                let next_idx = Arc::clone(&next_idx);
+                let abort_flag = Arc::clone(&abort_flag);
+                let results = Arc::clone(&results);
+                let first_err = Arc::clone(&first_err);
+                let items_arc = Arc::clone(&items_arc);
+                let out_dir = out_dir_path.clone();
+                let tag = safe_task_tag.clone();
+                let dl_bytes = Arc::clone(&downloaded_bytes);
+                let tot_bytes = Arc::clone(&total_bytes_shared);
+                let slide_milli = Arc::clone(&slide_milli);
+                let cancel_flag = Arc::clone(&cancel_flag);
+                let rate_limiter = rate_limiter.clone();
+                let first_byte_notified = Arc::clone(&first_byte_notified);
+                let first_byte_wake = Arc::clone(&first_byte_wake);
+
+                scope.spawn(move || loop {
+                    if cancel_flag.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_items {
+                        break;
+                    }
+                    let item = &items_arc[idx];
+                    let part_path = out_dir.join(format!(".simpan-{tag}-p{idx:03}.part"));
+                    let mut guard = TempFileGuard::new(vec![part_path.clone()]);
+
+                    match download_single_album_photo(
+                        &agent,
+                        item,
+                        &part_path,
+                        idx,
+                        &dl_bytes,
+                        &tot_bytes,
+                        &slide_milli,
+                        &cancel_flag,
+                        &abort_flag,
+                        rate_limiter.as_deref(),
+                        &first_byte_notified,
+                        &first_byte_wake,
+                    ) {
+                        Ok(file_size) => {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let clean_item_stem = sanitize_filename_stem(&item.filename_stem);
+                            match finalize_downloaded_artifact(
+                                &part_path,
+                                &out_dir,
+                                &clean_item_stem,
+                                &item.output_ext,
+                            ) {
+                                Ok(final_target) => {
+                                    guard.disarm();
+                                    if let Some(slot) = slide_milli.get(idx) {
+                                        slot.store(1000, Ordering::Relaxed);
+                                    }
+                                    if let Ok(mut vec_guard) = results.lock() {
+                                        vec_guard[idx] = Some((final_target, file_size));
+                                    }
+                                }
+                                Err(err) => {
+                                    abort_flag.store(true, Ordering::Relaxed);
+                                    if let Ok(mut e) = first_err.lock() {
+                                        if e.is_none() {
+                                            *e = Some(err);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            abort_flag.store(true, Ordering::Relaxed);
+                            if let Ok(mut e) = first_err.lock() {
+                                if e.is_none() {
+                                    *e = Some(err);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(FastDownloadError::Cancelled);
+        }
+        if let Ok(mut err_guard) = first_err.lock() {
+            if let Some(err) = err_guard.take() {
+                return Err(err);
+            }
+        }
+
+        let collected = results
+            .lock()
+            .map_err(|_| FastDownloadError::FallbackToYtDlp("Kunci hasil album rusak.".into()))?;
+        let mut first_target: Option<String> = None;
+        let mut total_size: u64 = 0;
+        for entry in collected.iter().flatten() {
+            if first_target.is_none() {
+                first_target = Some(entry.0.clone());
+            }
+            total_size = total_size.saturating_add(entry.1);
+        }
+
+        let target = first_target.ok_or_else(|| {
+            FastDownloadError::FallbackToYtDlp(
+                "Tidak ada foto album yang berhasil disimpan.".into(),
+            )
+        })?;
+        Ok((target, total_size))
+    })
+    .await
+    .map_err(|e| FastDownloadError::FallbackToYtDlp(format!("Worker album gagal: {e}")))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_single_album_photo(
+    agent: &ureq::Agent,
+    item: &AlbumPhotoItem,
+    part_path: &Path,
+    idx: usize,
+    downloaded_bytes: &AtomicU64,
+    total_bytes_shared: &AtomicU64,
+    slide_milli: &[AtomicU64],
+    cancel_flag: &AtomicBool,
+    abort_flag: &AtomicBool,
+    rate_limiter: Option<&SharedRateLimiter>,
+    first_byte_notified: &AtomicBool,
+    first_byte_wake: &Notify,
+) -> Result<u64, FastDownloadError> {
+    const MAX_SLIDE_RETRIES: usize = 3;
+
+    for attempt in 0..=MAX_SLIDE_RETRIES {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(FastDownloadError::Cancelled);
+        }
+        if abort_flag.load(Ordering::Relaxed) {
+            return Err(FastDownloadError::Cancelled);
+        }
+
+        let mut req = agent
+            .get(&item.stream.url)
+            .header(
+                "Accept",
+                "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
+            )
+            .header("Accept-Encoding", "identity");
+        for (k, v) in &item.stream.http_headers {
+            if !k.eq_ignore_ascii_case("accept-encoding") {
+                req = req.header(k, v);
+            }
+        }
+
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(err) => {
+                if attempt < MAX_SLIDE_RETRIES && !cancel_flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(150 * (attempt + 1) as u64));
+                    continue;
+                }
+                return Err(FastDownloadError::FallbackToYtDlp(format!(
+                    "Gagal mengunduh slide {}: {err}",
+                    idx + 1
+                )));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            if attempt < MAX_SLIDE_RETRIES && !cancel_flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(150 * (attempt + 1) as u64));
+                continue;
+            }
+            return Err(FastDownloadError::FallbackToYtDlp(format!(
+                "Server foto mengembalikan status HTTP {status} pada slide {}",
+                idx + 1
+            )));
+        }
+
+        let content_len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        if item.stream.filesize_bytes.is_none() {
+            if let Some(len) = content_len {
+                total_bytes_shared.fetch_add(len, Ordering::Relaxed);
+            }
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(part_path)
+            .map_err(|e| {
+                FastDownloadError::FallbackToYtDlp(format!("Gagal membuat berkas sementara: {e}"))
+            })?;
+
+        let mut reader = resp.into_body().into_reader();
+        let mut buf = vec![0u8; READ_BUF_BYTES];
+        let mut written = 0u64;
+        let mut read_err: Option<String> = None;
+
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(FastDownloadError::Cancelled);
+            }
+            if abort_flag.load(Ordering::Relaxed) {
+                return Err(FastDownloadError::Cancelled);
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(limiter) = rate_limiter {
+                        limiter.acquire(n, cancel_flag);
+                    }
+                    use std::io::Write;
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        read_err = Some(e.to_string());
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(slot) = slide_milli.get(idx) {
+                        let m = if let Some(len) = content_len {
+                            ((written.saturating_mul(950)) / len.max(1)).min(950)
+                        } else {
+                            (written / 1024).clamp(100, 900)
+                        };
+                        slot.store(m, Ordering::Relaxed);
+                    }
+                    if !first_byte_notified.swap(true, Ordering::Relaxed) {
+                        first_byte_wake.notify_waiters();
+                    }
+                }
+                Err(e) => {
+                    read_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+
+        let size_ok = read_err.is_none()
+            && written > 0
+            && content_len.is_none_or(|expected| written == expected);
+        if size_ok {
+            return Ok(written);
+        }
+
+        if written > 0 {
+            downloaded_bytes.fetch_sub(written, Ordering::Relaxed);
+        }
+        if let Some(slot) = slide_milli.get(idx) {
+            slot.store(0, Ordering::Relaxed);
+        }
+        if attempt < MAX_SLIDE_RETRIES && !cancel_flag.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(150 * (attempt + 1) as u64));
+            continue;
+        }
+        return Err(FastDownloadError::FallbackToYtDlp(read_err.unwrap_or_else(
+            || format!("Slide {} tidak lengkap ({written} byte)", idx + 1),
+        )));
+    }
+
+    Err(FastDownloadError::FallbackToYtDlp(
+        "Gagal mengunduh slide foto.".to_string(),
+    ))
 }
 
 /// Menjalankan future unduhan sambil terus meneruskan event progress dari ticker ke `sink`.
@@ -1902,6 +2271,142 @@ mod tests {
             progress_count,
             old_ms,
             old_ms as f64 / fast_ms.max(1) as f64
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn photo_album_downloads_multiple_slides_in_parallel_into_single_task() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp");
+        let addr = listener.local_addr().unwrap();
+        let payloads = [
+            vec![0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4],
+            vec![0xFFu8, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8, 9, 10],
+            vec![0xFFu8, 0xD8, 0xFF, 0xE0, 11, 12, 13, 14, 15, 16, 17, 18],
+        ];
+        let payloads_srv = payloads.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let body = if req.contains("/slide2.jpg") {
+                        &payloads_srv[1]
+                    } else if req.contains("/slide3.jpg") {
+                        &payloads_srv[2]
+                    } else {
+                        &payloads_srv[0]
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "simpan_album_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let plan = FastDownloadPlan {
+            filename_stem: "album_gunung".to_string(),
+            mode: FastDownloadMode::PhotoAlbum {
+                items: vec![
+                    AlbumPhotoItem {
+                        stream: DirectStreamSource {
+                            url: format!("http://{addr}/slide1.jpg"),
+                            http_headers: Vec::new(),
+                            filesize_bytes: None,
+                            extension: "jpg".to_string(),
+                        },
+                        filename_stem: "album_gunung - Slide 01".to_string(),
+                        output_ext: "jpg".to_string(),
+                    },
+                    AlbumPhotoItem {
+                        stream: DirectStreamSource {
+                            url: format!("http://{addr}/slide2.jpg"),
+                            http_headers: Vec::new(),
+                            filesize_bytes: None,
+                            extension: "jpg".to_string(),
+                        },
+                        filename_stem: "album_gunung - Slide 02".to_string(),
+                        output_ext: "jpg".to_string(),
+                    },
+                    AlbumPhotoItem {
+                        stream: DirectStreamSource {
+                            url: format!("http://{addr}/slide3.jpg"),
+                            http_headers: Vec::new(),
+                            filesize_bytes: None,
+                            extension: "jpg".to_string(),
+                        },
+                        filename_stem: "album_gunung - Slide 03".to_string(),
+                        output_ext: "jpg".to_string(),
+                    },
+                ],
+            },
+        };
+
+        struct DummySink {
+            last_pct: Mutex<f64>,
+            last_bytes: Mutex<u64>,
+        }
+        impl DownloadEventSink for DummySink {
+            fn on_progress(&self, p: DownloadProgress) {
+                *self.last_pct.lock().unwrap() = p.percent;
+                *self.last_bytes.lock().unwrap() = p.downloaded_bytes;
+            }
+            fn on_status(&self, _e: DownloadStatusEvent) {}
+        }
+        let sink = DummySink {
+            last_pct: Mutex::new(0.0),
+            last_bytes: Mutex::new(0),
+        };
+
+        let outcome = run_fast_download(
+            "album-test-1",
+            &plan,
+            &dir.to_string_lossy(),
+            None,
+            None,
+            None,
+            &sink,
+            None,
+        )
+        .await
+        .expect("PhotoAlbum harus sukses menyimpan semua slide paralel");
+
+        let _ = server.join();
+        assert_eq!(outcome.status, DownloadStatus::Completed);
+        assert_eq!(*sink.last_pct.lock().unwrap(), 100.0);
+        let expected_total = (payloads[0].len() + payloads[1].len() + payloads[2].len()) as u64;
+        assert_eq!(*sink.last_bytes.lock().unwrap(), expected_total);
+
+        assert_eq!(
+            fs::read(dir.join("album_gunung - Slide 01.jpg")).unwrap(),
+            payloads[0]
+        );
+        assert_eq!(
+            fs::read(dir.join("album_gunung - Slide 02.jpg")).unwrap(),
+            payloads[1]
+        );
+        assert_eq!(
+            fs::read(dir.join("album_gunung - Slide 03.jpg")).unwrap(),
+            payloads[2]
         );
 
         let _ = fs::remove_dir_all(&dir);

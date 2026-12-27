@@ -5,6 +5,7 @@
 //! - Pengunduhan gambar thumbnail media secara asinkron untuk UI `egui`.
 
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -116,6 +117,47 @@ pub fn fetch_text_blocking(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Pool klien HTTP Keep-Alive khusus pemuatan thumbnail agar perpindahan slide multi-foto
+/// tidak perlu mengulang jabat tangan DNS + TCP + TLS di setiap gambar.
+static SHARED_THUMBNAIL_AGENT: OnceLock<Mutex<Option<ureq::Agent>>> = OnceLock::new();
+
+fn shared_thumbnail_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::Agent {
+    let has_proxy = proxy_url.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_proxy {
+        return build_http_agent(proxy_url, timeout);
+    }
+
+    let lock = SHARED_THUMBNAIL_AGENT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(|| {
+            let tls = build_platform_tls_config();
+            ureq::Agent::config_builder()
+                .tls_config(tls)
+                .no_delay(true)
+                .max_idle_connections(16)
+                .max_idle_connections_per_host(8)
+                .max_idle_age(Duration::from_secs(20))
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .timeout_recv_response(Some(Duration::from_secs(8)))
+                .timeout_global(Some(timeout))
+                .max_redirects(5)
+                .user_agent(USER_AGENT)
+                .build()
+                .into()
+        })
+        .clone()
+}
+
+/// Melepas pool koneksi Keep-Alive thumbnail ketika aplikasi sedang menganggur agar RAM minimal.
+pub fn release_idle_thumbnail_pool() {
+    if let Some(lock) = SHARED_THUMBNAIL_AGENT.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Mengambil payload biner (mis. gambar thumbnail) secara aman dengan batas ukuran maksimum.
 pub fn fetch_bytes_blocking(
     url: &str,
@@ -128,7 +170,7 @@ pub fn fetch_bytes_blocking(
         return Err("Hanya URL HTTP/HTTPS yang diizinkan untuk thumbnail.".to_string());
     }
 
-    let agent = build_http_agent(proxy_url, timeout);
+    let agent = shared_thumbnail_agent(proxy_url, timeout);
     let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let mut req = agent.get(parsed.as_str()).header(
         "Accept",

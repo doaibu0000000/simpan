@@ -2596,7 +2596,7 @@ fn show_android_download_card(
                 );
             });
 
-            // 2. Garis pemisah tipis + Bilah 4 tombol aksi TINGGI TETAP 44 dp (bebas melar!)
+            // 2. Garis pemisah tipis + Bilah tombol aksi ringkas TINGGI TETAP 44 dp
             let (div_rect, _) = ui.allocate_exact_size(vec2(card_w, 1.0), Sense::hover());
             ui.painter()
                 .rect_filled(div_rect, CornerRadius::ZERO, colors.card_divider);
@@ -2627,46 +2627,6 @@ fn show_android_download_card(
                             DownloadRowAction::Remove(task.id.clone())
                         } else {
                             DownloadRowAction::Cancel(task.id.clone())
-                        };
-                    }
-
-                    // Buka folder (44x44 dp)
-                    if android_tinted_action_button(
-                        ui,
-                        IconKind::FolderSolid,
-                        colors.text_primary,
-                        colors.circle_bg,
-                        "Tampilkan di folder",
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = DownloadRowAction::RevealInFolder {
-                            output_path: task.output_path.clone(),
-                            fallback_dir: task.request.output_dir.clone(),
-                        };
-                    }
-
-                    // Ulangi / pilih kualitas lagi (44x44 dp)
-                    let reload_tip = if is_completed {
-                        "Pilih kualitas lagi"
-                    } else {
-                        "Coba unduh ulang"
-                    };
-                    if android_tinted_action_button(
-                        ui,
-                        IconKind::ReloadArrow,
-                        colors.text_primary,
-                        colors.circle_bg,
-                        reload_tip,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        action = if is_failed || is_cancelled {
-                            DownloadRowAction::Retry(task.id.clone())
-                        } else {
-                            DownloadRowAction::ExtractAgain(task.request.url.clone())
                         };
                     }
 

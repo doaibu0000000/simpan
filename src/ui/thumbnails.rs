@@ -12,7 +12,7 @@ use egui::{pos2, ColorImage, Context, Rect, TextureFilter, TextureHandle, Textur
 use crate::core::http::fetch_bytes_blocking;
 use crate::ui::image_decode::decode_rgba_image;
 
-const MAX_CACHED_TEXTURES: usize = 12;
+const MAX_CACHED_TEXTURES: usize = 32;
 const MAX_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(12);
 const THUMBNAIL_RETRY_COOLDOWN: Duration = Duration::from_secs(4);
@@ -149,6 +149,50 @@ impl ThumbnailCache {
                         .insert(url, (Instant::now(), prev_attempts.saturating_add(1)));
                 }
             }
+        }
+    }
+
+    /// Memeriksa apakah thumbnail untuk `url` sudah tersedia di cache GPU tanpa memicu unduhan baru.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn get_cached(&self, url: &str) -> Option<&TextureHandle> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.textures.get(trimmed)
+    }
+
+    /// Mengembalikan `true` bila `url` sedang aktif diunduh di latar belakang.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn is_in_flight(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        !trimmed.is_empty() && self.in_flight.contains(trimmed)
+    }
+
+    /// Memuat lebih dulu beberapa URL thumbnail slide secara paralel (dibatasi `max_in_flight`)
+    /// agar perpindahan antar slide di modal multi-foto langsung instan 0 ms.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn prefetch_urls(
+        &mut self,
+        urls: &[&str],
+        max_in_flight: usize,
+        proxy_url: Option<&str>,
+        runtime: &tokio::runtime::Handle,
+        ctx: &Context,
+    ) {
+        let limit = max_in_flight.max(1);
+        for &raw_url in urls {
+            if self.in_flight.len() >= limit {
+                break;
+            }
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty()
+                || self.textures.contains_key(trimmed)
+                || self.in_flight.contains(trimmed)
+            {
+                continue;
+            }
+            let _ = self.get_or_request(trimmed, proxy_url, runtime, ctx);
         }
     }
 
