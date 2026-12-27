@@ -29,7 +29,9 @@ use crate::core::engine::playlist::{
     resolve_youtube_playlist_url, PlaylistInfo, DEFAULT_PLAYLIST_TIMEOUT,
 };
 use crate::core::engine::social_fast::fetch_social_metadata_fast;
-use crate::core::engine::youtube_fast::fetch_youtube_metadata_fast;
+use crate::core::engine::youtube_fast::{
+    fetch_youtube_community_post_fast, fetch_youtube_metadata_fast,
+};
 use crate::core::engine::EngineError;
 use crate::core::filesystem::{
     ensure_writable_directory, expected_extension_for_preset, resolve_existing_file_path,
@@ -246,14 +248,24 @@ pub async fn fetch_media_info(url: &str, settings: &AppSettings) -> FetchMediaIn
             if parsed_url.platform == Platform::YouTube
                 && parsed_url.kind_hint != MediaKind::Playlist
             {
-                if let Some(video_id) = parsed_url.content_id.as_deref() {
-                    if let Some(raw_meta) = fetch_youtube_metadata_fast(
-                        video_id,
-                        &parsed_url.normalized_url,
-                        settings.proxy_url.as_deref(),
-                    )
-                    .await
-                    {
+                if let Some(content_id) = parsed_url.content_id.as_deref() {
+                    let is_community_post = parsed_url.normalized_url.contains("/post/");
+                    let raw_meta = if is_community_post {
+                        fetch_youtube_community_post_fast(
+                            content_id,
+                            &parsed_url.normalized_url,
+                            settings.proxy_url.as_deref(),
+                        )
+                        .await
+                    } else {
+                        fetch_youtube_metadata_fast(
+                            content_id,
+                            &parsed_url.normalized_url,
+                            settings.proxy_url.as_deref(),
+                        )
+                        .await
+                    };
+                    if let Some(raw_meta) = raw_meta {
                         let media = normalize_media_info(&raw_meta, &parsed_url);
                         let presets =
                             build_quality_presets_for_platform(&media.formats, media.platform);

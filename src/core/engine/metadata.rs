@@ -518,23 +518,90 @@ pub fn is_allowed_meta_cdn_video_url(candidate: &str) -> bool {
         || host.ends_with(".fbsbx.com")
 }
 
-fn decode_basic_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+/// Mendekode entitas HTML standar beserta entitas numerik desimal (`&#064;`) dan heksadesimal
+/// (`&#xb7;`, `&#xa0;`, `&#x1f33c;`) menjadi karakter UTF-8 bersih.
+pub(crate) fn decode_html_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = raw[i..].find(';') {
+                if semi_rel > 1 && semi_rel <= 12 {
+                    let entity = &raw[i + 1..i + semi_rel];
+                    let decoded: Option<char> = match entity {
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "nbsp" => Some(' '),
+                        "middot" => Some('·'),
+                        "bull" => Some('•'),
+                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .map(|c| if c == '\u{00A0}' { ' ' } else { c })
+                        }
+                        _ if entity.starts_with('#') => entity[1..]
+                            .parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| if c == '\u{00A0}' { ' ' } else { c }),
+                        _ => None,
+                    };
+                    if let Some(ch) = decoded {
+                        out.push(ch);
+                        i += semi_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
-fn extract_meta_tag_content(html: &str, property_name: &str) -> Option<String> {
+/// Mengekstrak nilai `content="..."` dari tag `<meta>` dengan pencocokan persis nama properti
+/// (mencegah `og:image:alt` salah terbaca sebagai `og:image`).
+pub(crate) fn extract_meta_tag_content(html: &str, property_name: &str) -> Option<String> {
     let lower_html = html.to_ascii_lowercase();
     let needle = property_name.to_ascii_lowercase();
+    let bytes = lower_html.as_bytes();
     let mut search_from = 0;
 
     while let Some(pos) = lower_html[search_from..].find(&needle) {
         let abs_pos = search_from + pos;
-        let tag_start = lower_html[..abs_pos].rfind("<meta")?;
-        let tag_end_rel = lower_html[tag_start..].find('>')?;
+        let end_pos = abs_pos + needle.len();
+        let exact_quoted = abs_pos > 0
+            && end_pos < bytes.len()
+            && matches!(bytes[abs_pos - 1], b'"' | b'\'')
+            && bytes[end_pos] == bytes[abs_pos - 1];
+
+        if !exact_quoted {
+            search_from = end_pos;
+            continue;
+        }
+
+        let Some(tag_start) = lower_html[..abs_pos].rfind("<meta") else {
+            search_from = end_pos;
+            continue;
+        };
+        let Some(tag_end_rel) = lower_html[tag_start..].find('>') else {
+            break;
+        };
+        if abs_pos >= tag_start + tag_end_rel {
+            search_from = end_pos;
+            continue;
+        }
+
         let tag_slice = &html[tag_start..tag_start + tag_end_rel + 1];
         let tag_lower = &lower_html[tag_start..tag_start + tag_end_rel + 1];
 
@@ -544,7 +611,7 @@ fn extract_meta_tag_content(html: &str, property_name: &str) -> Option<String> {
             if let Some(q @ ('"' | '\'')) = quote {
                 let rest = &after_eq[1..];
                 if let Some(end_q) = rest.find(q) {
-                    let value = decode_basic_html_entities(rest[..end_q].trim());
+                    let value = decode_html_entities(rest[..end_q].trim());
                     if !value.is_empty() {
                         return Some(value);
                     }
@@ -689,12 +756,386 @@ fn extract_threads_image_candidates(html: &str) -> Vec<(String, Option<u32>, Opt
     results
 }
 
+fn extract_threads_post_object_by_code(html: &str, post_code: &str) -> Option<serde_json::Value> {
+    if post_code.is_empty() || post_code == "threads" {
+        return None;
+    }
+    let needle = format!("\"code\":\"{post_code}\"");
+    let bytes = html.as_bytes();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = html[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        search_from = pos + needle.len();
+
+        // Mundur ke kurung kurawal `{` pembuka objek JSON postingan target
+        let mut depth = 0i32;
+        let mut start = pos;
+        let mut in_str = false;
+        while start > 0 {
+            start -= 1;
+            let b = bytes[start];
+            if b == b'"' {
+                let mut slashes = 0usize;
+                let mut k = start;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    slashes += 1;
+                    k -= 1;
+                }
+                if slashes.is_multiple_of(2) {
+                    in_str = !in_str;
+                }
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if b == b'}' {
+                depth += 1;
+            } else if b == b'{' {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+        if bytes.get(start) != Some(&b'{') {
+            continue;
+        }
+
+        // Maju ke kurung kurawal `}` penutup yang seimbang (batas aman 512 KiB per objek)
+        let max_end = (start + 512 * 1024).min(bytes.len());
+        let mut end = start;
+        let mut fwd_depth = 0i32;
+        let mut fwd_str = false;
+        let mut fwd_esc = false;
+        let mut found_end = None;
+        while end < max_end {
+            let b = bytes[end];
+            if fwd_str {
+                if fwd_esc {
+                    fwd_esc = false;
+                } else if b == b'\\' {
+                    fwd_esc = true;
+                } else if b == b'"' {
+                    fwd_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => fwd_str = true,
+                    b'{' => fwd_depth += 1,
+                    b'}' => {
+                        fwd_depth -= 1;
+                        if fwd_depth == 0 {
+                            found_end = Some(end + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            end += 1;
+        }
+
+        let Some(obj_end) = found_end else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&html[start..obj_end]) else {
+            continue;
+        };
+        if val.get("code").and_then(|v| v.as_str()) == Some(post_code)
+            && (val.get("video_versions").is_some()
+                || val.get("image_versions2").is_some()
+                || val.get("carousel_media").is_some())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn best_threads_candidate_from_node(
+    node: &serde_json::Value,
+) -> Option<(String, Option<u32>, Option<u32>)> {
+    let cands = node
+        .get("image_versions2")
+        .and_then(|iv| iv.get("candidates"))
+        .and_then(|c| c.as_array())?;
+    struct ThreadsPhotoCandidate {
+        is_std: bool,
+        area: u64,
+        url: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    }
+    let mut best: Option<ThreadsPhotoCandidate> = None;
+    for item in cands {
+        let Some(raw_u) = item.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let url = raw_u
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .trim()
+            .to_string();
+        if !is_allowed_meta_cdn_image_url(&url) {
+            continue;
+        }
+        let low = url.to_ascii_lowercase();
+        let is_std = !low.contains(".heic") && !low.contains(".avif");
+        let w = item
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let h = item
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        if let (Some(ww), Some(hh)) = (w, h) {
+            if ww <= 320 && hh <= 320 {
+                continue;
+            }
+        }
+        let area = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
+        let better = match best.as_ref() {
+            None => true,
+            Some(b) => (is_std && !b.is_std) || (is_std == b.is_std && area > b.area),
+        };
+        if better {
+            best = Some(ThreadsPhotoCandidate {
+                is_std,
+                area,
+                url,
+                width: w,
+                height: h,
+            });
+        }
+    }
+    best.map(|b| (b.url, b.width, b.height))
+}
+
+fn collect_threads_videos_from_node(
+    node: &serde_json::Value,
+    default_w: Option<u32>,
+    default_h: Option<u32>,
+    out_urls: &mut Vec<String>,
+    out_formats: &mut Vec<RawYtDlpFormat>,
+) {
+    let Some(versions) = node.get("video_versions").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for (idx, ver) in versions.iter().enumerate() {
+        let Some(raw_u) = ver.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let url = raw_u
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .trim()
+            .to_string();
+        if !is_allowed_meta_cdn_video_url(&url) || out_urls.contains(&url) {
+            continue;
+        }
+        out_urls.push(url.clone());
+        let w = ver
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .or(default_w);
+        let h = ver
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .or(default_h);
+        out_formats.push(RawYtDlpFormat {
+            format_id: format!("threads-{}", out_formats.len() + idx),
+            ext: Some("mp4".to_string()),
+            protocol: Some("https".to_string()),
+            width: w,
+            height: h.or(Some(if out_formats.is_empty() { 1080 } else { 720 })),
+            resolution: match (w, h) {
+                (Some(ww), Some(hh)) if ww > 0 && hh > 0 => Some(format!("{ww}x{hh}")),
+                _ => None,
+            },
+            vcodec: Some("h264".to_string()),
+            acodec: Some("mp4a".to_string()),
+            url: Some(url),
+            ..Default::default()
+        });
+    }
+}
+
+fn parse_threads_scoped_post_json(
+    post: &serde_json::Value,
+    post_id: &str,
+    post_url: &str,
+    html: &str,
+) -> Option<(RawYtDlpMetadata, Vec<String>)> {
+    let username = post
+        .get("user")
+        .and_then(|u| u.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let caption = post
+        .get("caption")
+        .and_then(|c| c.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+        .map(ToString::to_string);
+    let og_title = extract_meta_tag_content(html, "og:title").filter(|s| !s.is_empty());
+    let title = caption.or(og_title);
+    let orig_w = post
+        .get("original_width")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .map(|v| v as u32);
+    let orig_h = post
+        .get("original_height")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .map(|v| v as u32);
+
+    let mut video_urls: Vec<String> = Vec::new();
+    let mut video_formats: Vec<RawYtDlpFormat> = Vec::new();
+    let mut photos: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+
+    if let Some(carousel) = post.get("carousel_media").and_then(|v| v.as_array()) {
+        for item in carousel {
+            let iw = item
+                .get("original_width")
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let ih = item
+                .get("original_height")
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .map(|v| v as u32);
+            let before = video_formats.len();
+            collect_threads_videos_from_node(item, iw, ih, &mut video_urls, &mut video_formats);
+            if video_formats.len() == before {
+                if let Some((img_url, pw, ph)) = best_threads_candidate_from_node(item) {
+                    if !photos.iter().any(|(u, _, _)| u == &img_url) {
+                        photos.push((img_url, pw.or(iw), ph.or(ih)));
+                    }
+                }
+            }
+        }
+    } else {
+        collect_threads_videos_from_node(post, orig_w, orig_h, &mut video_urls, &mut video_formats);
+        if video_formats.is_empty() {
+            if let Some((img_url, pw, ph)) = best_threads_candidate_from_node(post) {
+                photos.push((img_url, pw.or(orig_w), ph.or(orig_h)));
+            }
+        }
+    }
+
+    if !video_formats.is_empty() {
+        let thumb = best_threads_candidate_from_node(post)
+            .map(|(u, _, _)| u)
+            .or_else(|| extract_meta_tag_content(html, "og:image"));
+        let meta = RawYtDlpMetadata {
+            id: post_id.to_string(),
+            title: title.or_else(|| Some("Video Publik Threads".to_string())),
+            webpage_url: Some(post_url.to_string()),
+            original_url: Some(post_url.to_string()),
+            uploader: username.clone(),
+            uploader_id: username,
+            thumbnail: thumb,
+            ext: Some("mp4".to_string()),
+            width: orig_w,
+            height: orig_h,
+            extractor: Some("Threads".to_string()),
+            extractor_key: Some("Threads".to_string()),
+            formats: video_formats,
+            ..Default::default()
+        };
+        return Some((meta, video_urls));
+    }
+
+    if !photos.is_empty() {
+        let total = photos.len();
+        let thumb = Some(photos[0].0.clone());
+        let mut photo_urls = Vec::with_capacity(total);
+        let mut formats = Vec::with_capacity(total);
+        for (idx, (img_url, w, h)) in photos.into_iter().enumerate() {
+            photo_urls.push(img_url.clone());
+            let note = if total > 1 {
+                format!("Foto {}/{total}", idx + 1)
+            } else {
+                "Foto asli".to_string()
+            };
+            let ext = if img_url.to_ascii_lowercase().contains(".png") {
+                "png"
+            } else if img_url.to_ascii_lowercase().contains(".webp") {
+                "webp"
+            } else {
+                "jpg"
+            };
+            formats.push(RawYtDlpFormat {
+                format_id: format!("threads-photo-{}", idx + 1),
+                ext: Some(ext.to_string()),
+                protocol: Some("https".to_string()),
+                format_note: Some(note.clone()),
+                resolution: Some(note),
+                width: w,
+                height: h,
+                vcodec: Some("image".to_string()),
+                acodec: Some("none".to_string()),
+                url: Some(img_url),
+                ..Default::default()
+            });
+        }
+        let meta = RawYtDlpMetadata {
+            id: post_id.to_string(),
+            title: title.or_else(|| Some("Foto Publik Threads".to_string())),
+            webpage_url: Some(post_url.to_string()),
+            original_url: Some(post_url.to_string()),
+            uploader: username.clone(),
+            uploader_id: username,
+            thumbnail: thumb,
+            ext: Some("jpg".to_string()),
+            extractor: Some("Threads".to_string()),
+            extractor_key: Some("Threads".to_string()),
+            formats,
+            ..Default::default()
+        };
+        return Some((meta, photo_urls));
+    }
+
+    None
+}
+
 /// Mem-parsing HTML halaman publik Threads (`og:video` / `video_versions` serta foto tunggal &
 /// carousel `image_versions2` / `og:image`) menjadi `RawYtDlpMetadata` beserta URL CDN Meta.
 pub fn parse_public_threads_html(
     html: &str,
     post_url: &str,
 ) -> Option<(RawYtDlpMetadata, Vec<String>)> {
+    let post_id = url::Url::parse(post_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(ToString::to_string))
+        })
+        .unwrap_or_else(|| "threads".to_string());
+
+    // Prioritaskan objek JSON milik postingan target (`"code":"<post_id>"`) agar media balasan
+    // atau komentar di bawah postingan tidak ikut terbaca.
+    if let Some(post_obj) = extract_threads_post_object_by_code(html, &post_id) {
+        if let Some(scoped) = parse_threads_scoped_post_json(&post_obj, &post_id, post_url, html) {
+            return Some(scoped);
+        }
+    }
+
     let mut video_urls: Vec<String> = Vec::new();
     let mut push_unique = |candidate: String| {
         if is_allowed_meta_cdn_video_url(&candidate) && !video_urls.contains(&candidate) {
@@ -741,14 +1182,6 @@ pub fn parse_public_threads_html(
         }
         cursor = start + 16;
     }
-
-    let post_id = url::Url::parse(post_url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(ToString::to_string))
-        })
-        .unwrap_or_else(|| "threads".to_string());
 
     if !video_urls.is_empty() {
         let title = extract_meta_tag_content(html, "og:title")
@@ -1416,5 +1849,39 @@ mod tests {
         assert_eq!(meta.formats[0].resolution.as_deref(), Some("Foto 1/2"));
         assert_eq!(meta.formats[1].resolution.as_deref(), Some("Foto 2/2"));
         assert_eq!(meta.formats[0].width, Some(1080));
+    }
+
+    #[test]
+    fn threads_scoped_post_ignores_reply_videos_and_decodes_html_entities() {
+        assert_eq!(
+            decode_html_entities("56K views &#xb7; &#xa0;(&#064;user) &#x2766;"),
+            "56K views ·  (@user) ❦"
+        );
+        let html = r#"<html><head>
+            <meta property="og:title" content="Putri (&#064;princessmirandaas) on Threads" />
+            <meta property="og:image:alt" content="Not a url" />
+            <meta property="og:image" content="https://scontent.cdninstagram.com/v/og_ok.jpg" />
+        </head><body>
+            {"post":{"code":"DhJDBS_DCXN","user":{"username":"princessmirandaas"},"caption":{"text":"Info open trip gunung rinjani"},"video_versions":null,"image_versions2":{"candidates":[{"url":"https:\/\/scontent.cdninstagram.com\/v\/rinjani_post.jpg","width":1289,"height":1473}]}}}
+            {"reply":{"code":"Reply999999","video_versions":[{"url":"https:\/\/scontent.cdninstagram.com\/v\/reply_video.mp4","width":720,"height":1280}]}}
+        </body></html>"#;
+
+        assert_eq!(
+            extract_meta_tag_content(html, "og:image").as_deref(),
+            Some("https://scontent.cdninstagram.com/v/og_ok.jpg")
+        );
+
+        let (meta, urls) = parse_public_threads_html(
+            html,
+            "https://www.threads.com/@princessmirandaas/post/DhJDBS_DCXN",
+        )
+        .expect("target Threads photo post must parse without reply video");
+        assert_eq!(meta.ext.as_deref(), Some("jpg"));
+        assert_eq!(meta.title.as_deref(), Some("Info open trip gunung rinjani"));
+        assert_eq!(meta.uploader.as_deref(), Some("princessmirandaas"));
+        assert_eq!(
+            urls,
+            vec!["https://scontent.cdninstagram.com/v/rinjani_post.jpg"]
+        );
     }
 }

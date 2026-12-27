@@ -566,7 +566,7 @@ fn to_direct_source(fmt: &FormatOption) -> Option<DirectStreamSource> {
     Some(DirectStreamSource {
         url: url.to_string(),
         http_headers,
-        filesize_bytes: fmt.filesize_bytes,
+        filesize_bytes: fmt.exact_filesize_bytes,
         extension: fmt.extension.clone(),
     })
 }
@@ -1314,10 +1314,8 @@ fn parse_single_format(raw: &RawYtDlpFormat) -> Option<RankedFormat> {
             .map(|f| f.round() as u32)
     };
 
-    let filesize_bytes = raw
-        .filesize
-        .filter(|&b| b > 0)
-        .or_else(|| raw.filesize_approx.filter(|&b| b > 0));
+    let exact_filesize_bytes = raw.filesize.filter(|&b| b > 0);
+    let filesize_bytes = exact_filesize_bytes.or_else(|| raw.filesize_approx.filter(|&b| b > 0));
 
     let bitrate_raw = if is_audio_only {
         raw.abr.or(raw.tbr)
@@ -1395,6 +1393,7 @@ fn parse_single_format(raw: &RawYtDlpFormat) -> Option<RankedFormat> {
             bitrate_kbps: (bitrate_kbps > 0).then_some(bitrate_kbps),
             fps,
             filesize_bytes,
+            exact_filesize_bytes,
             has_video,
             has_audio,
             is_audio_only,

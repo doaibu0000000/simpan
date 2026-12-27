@@ -16,7 +16,9 @@ use crate::core::engine::runner::{
     DownloadEventSink, DownloadExecutionOutcome, DownloadStatusEvent,
 };
 use crate::core::engine::social_fast::fetch_social_metadata_fast;
-use crate::core::engine::youtube_fast::fetch_youtube_metadata_fast;
+use crate::core::engine::youtube_fast::{
+    fetch_youtube_community_post_fast, fetch_youtube_metadata_fast,
+};
 use crate::core::engine::EngineError;
 use crate::core::models::{
     DownloadProgress, DownloadQualityPreset, DownloadRequest, DownloadStatus, DownloadTask,
@@ -187,11 +189,19 @@ async fn resolve_jit_fast_plan(
 
     let raw_meta = match parsed.platform {
         Platform::YouTube => {
-            let video_id = parsed.content_id.as_deref()?;
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return None,
-                res = fetch_youtube_metadata_fast(video_id, &parsed.normalized_url, proxy) => res?,
+            let content_id = parsed.content_id.as_deref()?;
+            if parsed.normalized_url.contains("/post/") {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return None,
+                    res = fetch_youtube_community_post_fast(content_id, &parsed.normalized_url, proxy) => res?,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return None,
+                    res = fetch_youtube_metadata_fast(content_id, &parsed.normalized_url, proxy) => res?,
+                }
             }
         }
         _ => {

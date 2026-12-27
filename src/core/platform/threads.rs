@@ -5,6 +5,7 @@ use crate::core::platform::{host_matches, parse_http_url, path_segments, ParsedP
 /// - `threads.net/@<username>/post/<shortcode>`
 /// - `threads.com/@<username>/post/<shortcode>`
 /// - `threads.net/t/<shortcode>` dan `threads.com/t/<shortcode>` (short link)
+/// - `threads.net/share/<code>` dan `threads.com/share/<code>` (short link bagikan)
 /// - `threads.net/post/<shortcode>` dan `threads.com/post/<shortcode>`
 pub fn parse_threads_url(raw: &str) -> Option<ParsedPlatformUrl> {
     let url = parse_http_url(raw)?;
@@ -36,6 +37,16 @@ pub fn parse_threads_url(raw: &str) -> Option<ParsedPlatformUrl> {
             platform: Platform::Threads,
             original_url,
             normalized_url: format!("https://www.threads.com/t/{code}"),
+            content_id: Some((*code).to_string()),
+            kind_hint: MediaKind::Video,
+            is_short_link: true,
+            has_playlist: false,
+            playlist_id: None,
+        }),
+        ["share", code, ..] if is_valid_post_code(code) => Some(ParsedPlatformUrl {
+            platform: Platform::Threads,
+            original_url,
+            normalized_url: format!("https://www.threads.com/share/{code}"),
             content_id: Some((*code).to_string()),
             kind_hint: MediaKind::Video,
             is_short_link: true,
@@ -112,6 +123,15 @@ mod tests {
         assert_eq!(
             short.normalized_url,
             "https://www.threads.com/t/CuX_uyAB012"
+        );
+
+        let share = parse_threads_url("https://www.threads.com/share/IAR9TOjQz")
+            .expect("should parse /share/ short link");
+        assert!(share.is_short_link);
+        assert_eq!(share.content_id.as_deref(), Some("IAR9TOjQz"));
+        assert_eq!(
+            share.normalized_url,
+            "https://www.threads.com/share/IAR9TOjQz"
         );
 
         let direct = parse_threads_url("https://threads.com/post/CuX_uyAB012")

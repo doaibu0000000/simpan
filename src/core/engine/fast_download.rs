@@ -1382,6 +1382,50 @@ where
     }
 }
 
+/// Mengekstrak total ukuran berkas asli dari header HTTP `Content-Range: bytes 0-0/<total>`.
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let total_str = header_val.trim().rsplit('/').next()?.trim();
+    if total_str.is_empty() || total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Memeriksa dukungan HTTP 206 Range sekaligus ukuran asli (`Content-Length`) di server CDN
+/// dalam 1 paket ringan `Range: bytes=0-0` di atas soket Keep-Alive bersama.
+fn probe_remote_range_support(
+    agent: &ureq::Agent,
+    source: &DirectStreamSource,
+    cancel_flag: &AtomicBool,
+) -> Option<u64> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut req = agent
+        .get(source.url.trim())
+        .header("Range", "bytes=0-0")
+        .header("Accept-Encoding", "identity");
+    for (k, v) in &source.http_headers {
+        if !k.eq_ignore_ascii_case("range") && !k.eq_ignore_ascii_case("accept-encoding") {
+            req = req.header(k, v);
+        }
+    }
+    let resp = req.call().ok()?;
+    let status = resp.status().as_u16();
+    if status != 206 {
+        return None;
+    }
+    let total = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total)?;
+    // Habiskan 1 byte payload agar koneksi langsung kembali bersih ke pool Keep-Alive
+    let mut sink = [0u8; 16];
+    let _ = resp.into_body().into_reader().read(&mut sink);
+    Some(total)
+}
+
 /// Mengunduh satu stream HTTP ke `dest_path` menggunakan hingga 16 worker Range paralel work-stealing
 /// di atas berkas NTFS *sparse* (0 ms zero-fill stall) dan pool koneksi Keep-Alive bersama.
 #[allow(clippy::too_many_arguments)]
@@ -1411,7 +1455,34 @@ async fn download_stream_parallel(
         ));
     }
 
-    let known_size = source.filesize_bytes.filter(|&s| s > 0);
+    let is_image_stream = matches!(
+        source.extension.trim().to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp"
+    );
+
+    let mut known_size = source.filesize_bytes.filter(|&s| s > 0);
+    if known_size.is_none() && !is_image_stream && worker_cap > 1 {
+        let probe_src = source.clone();
+        let probe_proxy = proxy_url.clone();
+        let probe_cancel = Arc::clone(&cancel_flag);
+        if let Ok(Some(probed_total)) = tokio::task::spawn_blocking(move || {
+            let agent = shared_download_agent(probe_proxy.as_deref());
+            probe_remote_range_support(&agent, &probe_src, &probe_cancel)
+        })
+        .await
+        {
+            known_size = Some(probed_total);
+            if can_update_total {
+                total_bytes_shared.store(probed_total, Ordering::Relaxed);
+            } else {
+                total_bytes_shared.fetch_add(probed_total, Ordering::Relaxed);
+            }
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(FastDownloadError::Cancelled);
+        }
+    }
+
     let (raw_workers, chunk_vec) = match known_size {
         Some(total) => build_progressive_chunks(total),
         None => (1, Vec::new()),
@@ -1440,8 +1511,9 @@ async fn download_stream_parallel(
         let next_chunk = Arc::new(AtomicUsize::new(0));
         let aborted_error: Arc<Mutex<Option<FastDownloadError>>> = Arc::new(Mutex::new(None));
         let abort_flag = Arc::new(AtomicBool::new(false));
-        let source_arc = Arc::new(source);
-        let dest_arc = Arc::new(dest_path);
+        let stream_dl_bytes = Arc::new(AtomicU64::new(0));
+        let source_arc = Arc::new(source.clone());
+        let dest_arc = Arc::new(dest_path.clone());
 
         // Gunakan pool koneksi Keep-Alive persisten bersama (sudah di-prewarm saat modal terbuka!)
         let shared_agent = shared_download_agent(proxy_url.as_deref());
@@ -1452,6 +1524,7 @@ async fn download_stream_parallel(
             let src_ref = Arc::clone(&source_arc);
             let dest_ref = Arc::clone(&dest_arc);
             let dl_ref = Arc::clone(&downloaded_bytes);
+            let stream_dl_ref = Arc::clone(&stream_dl_bytes);
             let cancel_ref = Arc::clone(&cancel_flag);
             let abort_ref = Arc::clone(&abort_flag);
             let err_ref = Arc::clone(&aborted_error);
@@ -1493,6 +1566,7 @@ async fn download_stream_parallel(
                         end,
                         &mut buf,
                         &dl_ref,
+                        &stream_dl_ref,
                         &cancel_ref,
                         &abort_ref,
                         limiter_ref.as_deref(),
@@ -1513,14 +1587,41 @@ async fn download_stream_parallel(
         if cancel_flag.load(Ordering::Relaxed) {
             return Err(FastDownloadError::Cancelled);
         }
-        if let Some(err) = aborted_error
+        let parallel_err = aborted_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            return Err(err);
+            .take();
+        if let Some(err) = parallel_err {
+            // Bila CDN menolak Range (416/200) atau panjang file meleset, lanjut otomatis via single-stream
+            let should_retry_single = matches!(
+                &err,
+                FastDownloadError::FallbackToYtDlp(msg)
+                    if msg.contains("416")
+                        || msg.contains("status HTTP 200")
+                        || msg.contains("Chunk tidak lengkap")
+            );
+            if should_retry_single {
+                let rolled_back = stream_dl_bytes.load(Ordering::Relaxed);
+                if rolled_back > 0 {
+                    let mut cur = downloaded_bytes.load(Ordering::Relaxed);
+                    while let Err(next) = downloaded_bytes.compare_exchange_weak(
+                        cur,
+                        cur.saturating_sub(rolled_back),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
+                        cur = next;
+                    }
+                }
+                if can_update_total {
+                    total_bytes_shared.store(0, Ordering::Relaxed);
+                }
+            } else {
+                return Err(err);
+            }
+        } else {
+            return Ok(());
         }
-        return Ok(());
     }
 
     // Stream kecil (< 512 KiB) atau ukuran belum diketahui: 1 koneksi HTTP streaming cepat
@@ -1633,6 +1734,7 @@ fn download_single_chunk(
     end: u64,
     buf: &mut [u8],
     downloaded_bytes: &AtomicU64,
+    stream_dl_bytes: &AtomicU64,
     cancel_flag: &AtomicBool,
     abort_flag: &AtomicBool,
     rate_limiter: Option<&SharedRateLimiter>,
@@ -1747,6 +1849,7 @@ fn download_single_chunk(
                     })?;
                     written_in_chunk += n as u64;
                     downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    stream_dl_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     if !first_byte_notified.swap(true, Ordering::Relaxed) {
                         first_byte_wake.notify_waiters();
                     }
@@ -1765,6 +1868,7 @@ fn download_single_chunk(
         // Kurangi byte parsial sebelum mengulang chunk agar hitungan progress tetap akurat
         if written_in_chunk > 0 {
             downloaded_bytes.fetch_sub(written_in_chunk, Ordering::Relaxed);
+            stream_dl_bytes.fetch_sub(written_in_chunk, Ordering::Relaxed);
         }
 
         if attempt < MAX_CHUNK_RETRIES && !cancel_flag.load(Ordering::Relaxed) {

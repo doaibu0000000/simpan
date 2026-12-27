@@ -65,6 +65,9 @@ pub struct FormatOption {
     pub bitrate_kbps: Option<u32>,
     pub fps: Option<u32>,
     pub filesize_bytes: Option<u64>,
+    /// Ukuran pasti dari server (bukan estimasi bitrate × durasi) untuk chunk Range paralel.
+    #[serde(default, skip_serializing)]
+    pub exact_filesize_bytes: Option<u64>,
     pub has_video: bool,
     pub has_audio: bool,
     pub is_audio_only: bool,

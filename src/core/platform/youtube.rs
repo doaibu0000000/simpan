@@ -12,6 +12,7 @@ const YOUTUBE_VIDEO_ID_LEN: usize = 11;
 /// - `youtube.com/live/<id>`
 /// - `youtube.com/embed/<id>` dan `youtube-nocookie.com/embed/<id>`
 /// - `youtube.com/playlist?list=<playlist_id>`
+/// - `youtube.com/post/<post_id>` (Postingan Komunitas foto / carousel)
 /// - `youtube.com/show/VL<playlist_id>` & `youtube.com/browse/VL<playlist_id>` (Serial/Show/Podcast/Course)
 /// - `youtube.com/course?list=<playlist_id>` & `youtube.com/podcasts?list=<playlist_id>`
 pub fn parse_youtube_url(raw: &str) -> Option<ParsedPlatformUrl> {
@@ -156,6 +157,37 @@ pub fn parse_youtube_url(raw: &str) -> Option<ParsedPlatformUrl> {
                 playlist_id: None,
             })
         }
+        "post" => {
+            let post_id = segments
+                .get(1)
+                .copied()
+                .filter(|id| is_valid_community_post_id(id))?;
+            let normalized_url = format!("https://www.youtube.com/post/{post_id}");
+            Some(ParsedPlatformUrl {
+                platform: Platform::YouTube,
+                original_url,
+                normalized_url,
+                content_id: Some(post_id.to_string()),
+                kind_hint: MediaKind::Carousel,
+                is_short_link: false,
+                has_playlist: false,
+                playlist_id: None,
+            })
+        }
+        "channel" if segments.get(2) == Some(&"community") => {
+            let post_id = query_param(&url, "lb").filter(|id| is_valid_community_post_id(id))?;
+            let normalized_url = format!("https://www.youtube.com/post/{post_id}");
+            Some(ParsedPlatformUrl {
+                platform: Platform::YouTube,
+                original_url,
+                normalized_url,
+                content_id: Some(post_id),
+                kind_hint: MediaKind::Carousel,
+                is_short_link: false,
+                has_playlist: false,
+                playlist_id: None,
+            })
+        }
         "browse" => {
             // Tautan playlist dari YouTube / YouTube Music (`/browse/VL<PLAYLIST_ID>`)
             let list_id = segments
@@ -207,6 +239,13 @@ fn is_valid_video_id(candidate: &str) -> bool {
 fn is_valid_playlist_id(candidate: &str) -> bool {
     candidate.len() >= 2
         && candidate.len() <= 128
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_community_post_id(candidate: &str) -> bool {
+    (10..=128).contains(&candidate.len())
         && candidate
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -352,6 +391,34 @@ mod tests {
         assert_eq!(
             single.normalized_url,
             "https://www.youtube.com/watch?v=kOsElFkZy1w"
+        );
+    }
+
+    #[test]
+    fn parses_community_post_and_channel_community_urls() {
+        let post = parse_youtube_url(
+            "https://youtube.com/post/UgkxO2wN57yiSOCeF4EEHjg7kLmCWyh3fTIt?si=5GJWlrFOXHnksTbt",
+        )
+        .expect("should parse YouTube /post/ URL");
+        assert_eq!(post.platform, Platform::YouTube);
+        assert_eq!(post.kind_hint, MediaKind::Carousel);
+        assert_eq!(
+            post.content_id.as_deref(),
+            Some("UgkxO2wN57yiSOCeF4EEHjg7kLmCWyh3fTIt")
+        );
+        assert_eq!(
+            post.normalized_url,
+            "https://www.youtube.com/post/UgkxO2wN57yiSOCeF4EEHjg7kLmCWyh3fTIt"
+        );
+
+        let lb = parse_youtube_url(
+            "https://www.youtube.com/channel/UC1234567890/community?lb=UgkxYyKJaMm1xNGR_mxFsgX2B1Q982OFfW3m",
+        )
+        .expect("should parse /channel/.../community?lb= URL");
+        assert_eq!(lb.kind_hint, MediaKind::Carousel);
+        assert_eq!(
+            lb.normalized_url,
+            "https://www.youtube.com/post/UgkxYyKJaMm1xNGR_mxFsgX2B1Q982OFfW3m"
         );
     }
 

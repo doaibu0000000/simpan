@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::core::dependencies::{find_binary_in_path, YT_DLP_BINARY};
 use crate::core::engine::metadata::{append_optional_cookie_args, classify_ytdlp_stderr};
 use crate::core::engine::EngineError;
-use crate::core::http::fetch_text_blocking;
+use crate::core::http::build_http_agent;
 use crate::core::models::{MediaKind, Platform};
 use crate::core::platform::youtube::parse_youtube_url;
 use crate::core::platform::{detect_platform_url, ParsedPlatformUrl};
@@ -512,13 +512,28 @@ pub async fn fetch_youtube_playlist_fast(
         .map(ToString::to_string);
 
     tokio::task::spawn_blocking(move || {
-        let html = fetch_text_blocking(
-            &url,
-            proxy.as_deref(),
-            Duration::from_secs(8),
-            4 * 1024 * 1024,
-        )
-        .ok()?;
+        use std::io::Read;
+        let agent = build_http_agent(proxy.as_deref(), Duration::from_secs(10));
+        let resp = agent
+            .get(&url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        resp.into_body()
+            .as_reader()
+            .take(6 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+        let html = String::from_utf8_lossy(&buf);
         parse_youtube_playlist_html(&html, &url)
     })
     .await
@@ -526,7 +541,7 @@ pub async fn fetch_youtube_playlist_fast(
     .flatten()
 }
 
-fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
+pub(crate) fn extract_yt_initial_data_json(html: &str) -> Option<&str> {
     let markers = [
         "var ytInitialData = ",
         "window[\"ytInitialData\"] = ",
@@ -610,89 +625,229 @@ fn collect_playlist_video_renderers<'a>(node: &'a Value, out: &mut Vec<&'a Value
     }
 }
 
-/// Mem-parsing HTML halaman playlist YouTube publik (`ytInitialData`) menjadi `PlaylistInfo`.
+fn collect_lockup_view_models<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(v) = map.get("lockupViewModel") {
+                out.push(v);
+                return;
+            }
+            for child in map.values() {
+                collect_lockup_view_models(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_lockup_view_models(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_duration_badge_text(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || !cleaned.contains(':') {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for part in cleaned.split(':') {
+        let num = part.trim().parse::<u64>().ok()?;
+        total = total.checked_mul(60)?.checked_add(num)?;
+    }
+    Some(total)
+}
+
+fn extract_lockup_duration_seconds(lockup: &Value) -> Option<u64> {
+    let overlays = lockup
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)?;
+    for overlay in overlays {
+        let Some(badges) = overlay
+            .pointer("/thumbnailBottomOverlayViewModel/badges")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for badge in badges {
+            if let Some(text) = badge
+                .pointer("/thumbnailBadgeViewModel/text")
+                .and_then(Value::as_str)
+            {
+                if let Some(secs) = parse_duration_badge_text(text) {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_yt_video_id_str(candidate: &str) -> bool {
+    candidate.len() == 11
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Mem-parsing HTML halaman playlist YouTube publik (`ytInitialData`, baik skema lama
+/// `playlistVideoRenderer` maupun skema baru `lockupViewModel`) menjadi `PlaylistInfo`.
 pub fn parse_youtube_playlist_html(html: &str, playlist_url: &str) -> Option<PlaylistInfo> {
     let json_str = extract_yt_initial_data_json(html)?;
     let root: Value = serde_json::from_str(json_str).ok()?;
 
     let mut renderers = Vec::new();
     collect_playlist_video_renderers(&root, &mut renderers);
+    let mut lockups = Vec::new();
     if renderers.is_empty() {
+        collect_lockup_view_models(&root, &mut lockups);
+    }
+    if renderers.is_empty() && lockups.is_empty() {
         return None;
     }
 
-    let playlist_title = root
+    let resolved_title = root
         .pointer("/metadata/playlistMetadataRenderer/title")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            root.pointer("/header/playlistHeaderRenderer/title")
-                .and_then(extract_yt_text)
-                .as_deref()
-                .map(|_| "")
-        });
-    let resolved_title = playlist_title
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
             root.pointer("/header/playlistHeaderRenderer/title")
                 .and_then(extract_yt_text)
         })
+        .or_else(|| {
+            root.pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel/title/dynamicTextViewModel/text/content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
         .unwrap_or_else(|| "Playlist YouTube".to_string());
 
     let uploader = root
         .pointer("/header/playlistHeaderRenderer/ownerText")
-        .and_then(extract_yt_text);
-
-    let mut entries = Vec::with_capacity(renderers.len());
-    for (idx, r) in renderers.into_iter().enumerate() {
-        let vid = r
-            .get("videoId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if vid.is_empty() {
-            continue;
-        }
-        let title = r
-            .get("title")
-            .and_then(extract_yt_text)
-            .unwrap_or_else(|| format!("Video #{}", idx + 1));
-        if is_unavailable_title(&title) {
-            continue;
-        }
-        let duration_seconds = r
-            .get("lengthSeconds")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<u64>().ok());
-        let entry_uploader = r.get("shortBylineText").and_then(extract_yt_text);
-        let thumbnail_url = r
-            .pointer("/thumbnail/thumbnails")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.last())
-            .and_then(|t| t.get("url"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
-
-        let index = r
-            .get("index")
-            .and_then(extract_yt_text)
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(idx + 1);
-
-        entries.push(PlaylistEntry {
-            id: vid.to_string(),
-            title,
-            url: format!("https://www.youtube.com/watch?v={vid}"),
-            uploader: entry_uploader,
-            duration_seconds,
-            thumbnail_url,
-            index,
-            is_available: true,
+        .and_then(extract_yt_text)
+        .or_else(|| {
+            root.pointer("/header/pageHeaderRenderer/content/pageHeaderViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/avatarStack/avatarStackViewModel/text/content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(|s| s.strip_prefix("by ").unwrap_or(s).trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
         });
+
+    let mut entries = Vec::with_capacity(renderers.len().max(lockups.len()));
+    let mut seen_ids: Vec<String> = Vec::new();
+
+    if !renderers.is_empty() {
+        for (idx, r) in renderers.into_iter().enumerate() {
+            let vid = r
+                .get("videoId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if vid.is_empty() || seen_ids.iter().any(|id| id == vid) {
+                continue;
+            }
+            let title = r
+                .get("title")
+                .and_then(extract_yt_text)
+                .unwrap_or_else(|| format!("Video #{}", idx + 1));
+            if is_unavailable_title(&title) {
+                continue;
+            }
+            seen_ids.push(vid.to_string());
+            let duration_seconds = r
+                .get("lengthSeconds")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok());
+            let entry_uploader = r.get("shortBylineText").and_then(extract_yt_text);
+            let thumbnail_url = r
+                .pointer("/thumbnail/thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+
+            let index = r
+                .get("index")
+                .and_then(extract_yt_text)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(entries.len() + 1);
+
+            entries.push(PlaylistEntry {
+                id: vid.to_string(),
+                title,
+                url: format!("https://www.youtube.com/watch?v={vid}"),
+                uploader: entry_uploader,
+                duration_seconds,
+                thumbnail_url,
+                index,
+                is_available: true,
+            });
+        }
+    } else {
+        for lockup in lockups {
+            let content_type = lockup
+                .get("contentType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !content_type.is_empty() && content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
+                continue;
+            }
+            let vid = lockup
+                .get("contentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !is_valid_yt_video_id_str(vid) || seen_ids.iter().any(|id| id == vid) {
+                continue;
+            }
+            let title = lockup
+                .pointer("/metadata/lockupMetadataViewModel/title/content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("Video #{}", entries.len() + 1));
+            if is_unavailable_title(&title) {
+                continue;
+            }
+            seen_ids.push(vid.to_string());
+            let entry_uploader = lockup
+                .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let duration_seconds = extract_lockup_duration_seconds(lockup);
+            let thumbnail_url = lockup
+                .pointer("/contentImage/thumbnailViewModel/image/sources")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|s| s.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("http"))
+                .map(ToString::to_string)
+                .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
+
+            let index = entries.len() + 1;
+            entries.push(PlaylistEntry {
+                id: vid.to_string(),
+                title,
+                url: format!("https://www.youtube.com/watch?v={vid}"),
+                uploader: entry_uploader,
+                duration_seconds,
+                thumbnail_url,
+                index,
+                is_available: true,
+            });
+        }
     }
 
     if entries.is_empty() {
@@ -1046,5 +1201,78 @@ mod tests {
         assert_eq!(info.entries[0].id, "abc123XYZ01");
         assert_eq!(info.entries[0].duration_seconds, Some(305));
         assert_eq!(info.entries[1].title, "Bab 2: Async Tokio");
+    }
+
+    #[test]
+    fn parses_modern_youtube_lockup_view_model_playlist_html() {
+        let data = serde_json::json!({
+            "metadata": { "playlistMetadataRenderer": { "title": "Nabi Yusuf" } },
+            "header": {
+                "pageHeaderRenderer": {
+                    "content": {
+                        "pageHeaderViewModel": {
+                            "title": { "dynamicTextViewModel": { "text": { "content": "Nabi Yusuf" } } },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [{
+                                        "metadataParts": [{
+                                            "avatarStack": {
+                                                "avatarStackViewModel": {
+                                                    "text": { "content": "by Islamic Series Indonesian" }
+                                                }
+                                            }
+                                        }]
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "items": [
+                    {
+                        "lockupViewModel": {
+                            "contentId": "kOsElFkZy1w",
+                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "contentImage": {
+                                "thumbnailViewModel": {
+                                    "image": { "sources": [{ "url": "https://i.ytimg.com/vi/kOsElFkZy1w/hqdefault.jpg" }] },
+                                    "overlays": [{
+                                        "thumbnailBottomOverlayViewModel": {
+                                            "badges": [{ "thumbnailBadgeViewModel": { "text": "44:20" } }]
+                                        }
+                                    }]
+                                }
+                            },
+                            "metadata": {
+                                "lockupMetadataViewModel": {
+                                    "title": { "content": "Prophet Joseph Series - Episode 01" },
+                                    "metadata": {
+                                        "contentMetadataViewModel": {
+                                            "metadataRows": [{
+                                                "metadataParts": [{ "text": { "content": "Islamic Series Indonesian" } }]
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let html = format!("<html><script>var ytInitialData = {data};</script></html>");
+        let info = parse_youtube_playlist_html(
+            &html,
+            "https://www.youtube.com/playlist?list=PLva4ce7I-goQ6jgMigDCjCrYIOyPn6SKQ",
+        )
+        .expect("lockupViewModel playlist must parse");
+        assert_eq!(info.title, "Nabi Yusuf");
+        assert_eq!(info.uploader.as_deref(), Some("Islamic Series Indonesian"));
+        assert_eq!(info.entries.len(), 1);
+        assert_eq!(info.entries[0].id, "kOsElFkZy1w");
+        assert_eq!(info.entries[0].duration_seconds, Some(2660));
+        assert_eq!(info.entries[0].title, "Prophet Joseph Series - Episode 01");
     }
 }

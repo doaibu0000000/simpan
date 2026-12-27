@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::core::engine::metadata::{
-    is_allowed_meta_cdn_image_url, is_allowed_meta_cdn_video_url, parse_public_threads_html,
-    RawYtDlpFormat, RawYtDlpMetadata,
+    decode_html_entities, extract_meta_tag_content, is_allowed_meta_cdn_image_url,
+    is_allowed_meta_cdn_video_url, parse_public_threads_html, RawYtDlpFormat, RawYtDlpMetadata,
 };
 use crate::core::http::{build_http_agent, build_platform_tls_config};
 #[cfg(not(target_os = "android"))]
@@ -26,6 +26,7 @@ use crate::core::models::MediaKind;
 use crate::core::models::Platform;
 use crate::core::platform::instagram::parse_instagram_url;
 use crate::core::platform::pinterest::parse_pinterest_url;
+use crate::core::platform::threads::parse_threads_url;
 use crate::core::platform::ParsedPlatformUrl;
 use crate::core::storage::settings::validate_proxy_url;
 
@@ -225,7 +226,7 @@ fn fetch_social_metadata_fast_blocking(
         Platform::X => fetch_x_fast_blocking(agent, parsed, use_global_cache),
         Platform::Facebook => fetch_facebook_fast_blocking(agent, parsed),
         Platform::Pinterest => fetch_pinterest_fast_blocking(agent, parsed, proxy_url),
-        Platform::Threads => fetch_threads_fast_blocking(agent, parsed),
+        Platform::Threads => fetch_threads_fast_blocking(agent, parsed, proxy_url),
         Platform::YouTube => None,
     }
 }
@@ -270,9 +271,10 @@ fn percent_encode_component(input: &str) -> String {
     out
 }
 
-fn resolve_redirect_url_fast(
+fn resolve_redirect_url_with_ua(
     initial_url: &str,
     proxy_url: Option<&str>,
+    user_agent: &str,
     max_hops: usize,
     stop_when: impl Fn(&str) -> bool,
 ) -> Option<String> {
@@ -288,7 +290,7 @@ fn resolve_redirect_url_fast(
         }
         let resp = agent
             .get(&current)
-            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("User-Agent", user_agent)
             .header(
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -330,6 +332,21 @@ fn resolve_redirect_url_fast(
     stop_when(&current).then_some(current)
 }
 
+fn resolve_redirect_url_fast(
+    initial_url: &str,
+    proxy_url: Option<&str>,
+    max_hops: usize,
+    stop_when: impl Fn(&str) -> bool,
+) -> Option<String> {
+    resolve_redirect_url_with_ua(
+        initial_url,
+        proxy_url,
+        BROWSER_USER_AGENT,
+        max_hops,
+        stop_when,
+    )
+}
+
 fn unescape_json_string_url(raw: &str) -> String {
     raw.replace("\\/", "/")
         .replace("\\u0026", "&")
@@ -340,40 +357,65 @@ fn unescape_json_string_url(raw: &str) -> String {
 }
 
 fn decode_basic_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    decode_html_entities(raw)
 }
 
 fn extract_meta_content(html: &str, property_or_name: &str) -> Option<String> {
-    let lower_html = html.to_ascii_lowercase();
-    let needle = property_or_name.to_ascii_lowercase();
-    let mut search_from = 0;
+    extract_meta_tag_content(html, property_or_name)
+}
 
-    while let Some(pos) = lower_html[search_from..].find(&needle) {
-        let abs_pos = search_from + pos;
-        let tag_start = lower_html[..abs_pos].rfind("<meta")?;
-        let tag_end_rel = lower_html[tag_start..].find('>')?;
-        let tag_slice = &html[tag_start..tag_start + tag_end_rel + 1];
-        let tag_lower = &lower_html[tag_start..tag_start + tag_end_rel + 1];
+fn extract_nested_json_uri(haystack: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\":{{");
+    let start = haystack.find(&pattern)? + pattern.len() - 1;
+    let end_lim = (start + 900).min(haystack.len());
+    let mut safe_end = end_lim;
+    while safe_end > start && !haystack.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    extract_json_string_field(&haystack[start..safe_end], "uri")
+}
 
-        if let Some(content_idx) = tag_lower.find("content=") {
-            let after_eq = &tag_slice[content_idx + 8..];
-            let quote = after_eq.chars().next();
-            if let Some(q @ ('"' | '\'')) = quote {
-                let rest = &after_eq[1..];
-                if let Some(end_q) = rest.find(q) {
-                    let value = decode_basic_html_entities(rest[..end_q].trim());
-                    if !value.is_empty() {
-                        return Some(value);
+fn extract_balanced_json_array_after<'a>(
+    haystack: &'a str,
+    anchor: usize,
+    marker: &str,
+    max_len: usize,
+) -> Option<&'a str> {
+    let rel = haystack[anchor..].find(marker)?;
+    let arr_start = anchor + rel + marker.len() - 1;
+    let bytes = haystack.as_bytes();
+    if bytes.get(arr_start) != Some(&b'[') {
+        return None;
+    }
+    let limit = (arr_start + max_len).min(bytes.len());
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = arr_start;
+    while i < limit {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&haystack[arr_start..=i]);
                     }
                 }
+                _ => {}
             }
         }
-        search_from = tag_start + tag_end_rel + 1;
+        i += 1;
     }
     None
 }
@@ -3172,7 +3214,8 @@ fn extract_facebook_photo_candidates(html: &str) -> Vec<(String, Option<u32>, Op
     }
 
     // Prioritaskan objek foto utama (`photo_image`, `viewer_image`) agar tidak mengambil avatar komentar
-    for field in ["\"photo_image\":{", "\"viewer_image\":{"] {
+    // Prioritaskan `viewer_image` (resolusi penuh 1080x1440) sebelum `photo_image`
+    for field in ["\"viewer_image\":{", "\"photo_image\":{"] {
         let mut cursor = 0usize;
         while let Some(rel) = html[cursor..].find(field) {
             let start = cursor + rel + field.len() - 1;
@@ -3204,6 +3247,59 @@ fn extract_facebook_photo_candidates(html: &str) -> Vec<(String, Option<u32>, Op
     results
 }
 
+fn is_explicit_facebook_video_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    low.contains("/reel/")
+        || low.contains("/reels/")
+        || low.contains("/videos/")
+        || low.contains("/watch")
+        || low.contains("/share/v/")
+        || low.contains("/share/r/")
+        || low.contains("fb.watch/")
+        || low.contains("video.php")
+}
+
+fn build_facebook_photo_metadata(
+    photos: Vec<(String, Option<u32>, Option<u32>)>,
+    fallback_id: &str,
+    normalized_url: &str,
+    raw_title: Option<String>,
+    headers: &HashMap<String, String>,
+) -> RawYtDlpMetadata {
+    let total = photos.len();
+    let thumbnail = Some(photos[0].0.clone());
+    let formats: Vec<RawYtDlpFormat> = photos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (url, w, h))| {
+            make_photo_format(
+                format!("fb-photo-{}", idx + 1),
+                url,
+                idx,
+                total,
+                w,
+                h,
+                headers.clone(),
+            )
+        })
+        .collect();
+
+    RawYtDlpMetadata {
+        id: fallback_id.to_string(),
+        title: raw_title.or_else(|| Some("Foto Publik Facebook".to_string())),
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        duration: None,
+        thumbnail,
+        ext: Some("jpg".to_string()),
+        extractor: Some("facebook".to_string()),
+        extractor_key: Some("Facebook".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    }
+}
+
 /// Mem-parsing HTML halaman publik Facebook menjadi `RawYtDlpMetadata` berisi stream video
 /// HD/SD MP4 maupun foto tunggal / album publik dari CDN Meta (`fbcdn.net`).
 pub fn parse_facebook_html(
@@ -3211,14 +3307,6 @@ pub fn parse_facebook_html(
     fallback_id: &str,
     normalized_url: &str,
 ) -> Option<RawYtDlpMetadata> {
-    let hd_url = extract_json_string_field(html, "browser_native_hd_url")
-        .or_else(|| extract_json_string_field(html, "playable_url_quality_hd"))
-        .filter(|u| is_allowed_meta_cdn_video_url(u));
-
-    let sd_url = extract_json_string_field(html, "browser_native_sd_url")
-        .or_else(|| extract_json_string_field(html, "playable_url"))
-        .filter(|u| is_allowed_meta_cdn_video_url(u));
-
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
 
@@ -3231,6 +3319,53 @@ pub fn parse_facebook_html(
                 .to_string()
         })
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("facebook"));
+
+    // Untuk URL postingan/foto (`/posts/`, `/photo`, `/permalink.php`), fokuskan ekstraksi ke
+    // blok `"attachments":[...]` milik postingan target agar Reels rekomendasi di bawah halaman
+    // tidak salah terunduh menggantikan foto/album utama.
+    let mut video_search_scope = html;
+    if !is_explicit_facebook_video_url(normalized_url) {
+        let post_anchor = (!fallback_id.is_empty() && fallback_id != "facebook")
+            .then(|| {
+                let marker = format!("\"post_id\":\"{fallback_id}\"");
+                html.find(&marker)
+            })
+            .flatten()
+            .unwrap_or(0);
+
+        if let Some(att_slice) =
+            extract_balanced_json_array_after(html, post_anchor, "\"attachments\":[", 400 * 1024)
+        {
+            let att_has_video = extract_json_string_field(att_slice, "browser_native_hd_url")
+                .or_else(|| extract_json_string_field(att_slice, "browser_native_sd_url"))
+                .or_else(|| extract_json_string_field(att_slice, "playable_url_quality_hd"))
+                .or_else(|| extract_json_string_field(att_slice, "playable_url"))
+                .is_some_and(|u| is_allowed_meta_cdn_video_url(&u));
+
+            if att_has_video {
+                video_search_scope = att_slice;
+            } else {
+                let scoped_photos = extract_facebook_photo_candidates(att_slice);
+                if !scoped_photos.is_empty() {
+                    return Some(build_facebook_photo_metadata(
+                        scoped_photos,
+                        fallback_id,
+                        normalized_url,
+                        raw_title,
+                        &headers,
+                    ));
+                }
+            }
+        }
+    }
+
+    let hd_url = extract_json_string_field(video_search_scope, "browser_native_hd_url")
+        .or_else(|| extract_json_string_field(video_search_scope, "playable_url_quality_hd"))
+        .filter(|u| is_allowed_meta_cdn_video_url(u));
+
+    let sd_url = extract_json_string_field(video_search_scope, "browser_native_sd_url")
+        .or_else(|| extract_json_string_field(video_search_scope, "playable_url"))
+        .filter(|u| is_allowed_meta_cdn_video_url(u));
 
     if hd_url.is_some() || sd_url.is_some() {
         let mut formats = Vec::new();
@@ -3273,10 +3408,13 @@ pub fn parse_facebook_html(
         }
 
         let thumbnail = extract_meta_content(html, "og:image")
+            .or_else(|| extract_nested_json_uri(video_search_scope, "preferred_thumbnail"))
+            .or_else(|| extract_nested_json_uri(html, "preferred_thumbnail"))
             .or_else(|| extract_json_string_field(html, "preferred_thumbnail"))
             .filter(|u| u.starts_with("http"));
 
-        let duration = extract_json_u64_field(html, "playable_duration_in_ms")
+        let duration = extract_json_u64_field(video_search_scope, "playable_duration_in_ms")
+            .or_else(|| extract_json_u64_field(html, "playable_duration_in_ms"))
             .filter(|&ms| ms > 0)
             .map(|ms| (ms as f64) / 1000.0);
 
@@ -3302,38 +3440,13 @@ pub fn parse_facebook_html(
         return None;
     }
 
-    let total = photos.len();
-    let thumbnail = Some(photos[0].0.clone());
-    let formats: Vec<RawYtDlpFormat> = photos
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (url, w, h))| {
-            make_photo_format(
-                format!("fb-photo-{}", idx + 1),
-                url,
-                idx,
-                total,
-                w,
-                h,
-                headers.clone(),
-            )
-        })
-        .collect();
-
-    Some(RawYtDlpMetadata {
-        id: fallback_id.to_string(),
-        title: raw_title.or_else(|| Some("Foto Publik Facebook".to_string())),
-        webpage_url: Some(normalized_url.to_string()),
-        original_url: Some(normalized_url.to_string()),
-        duration: None,
-        thumbnail,
-        ext: Some("jpg".to_string()),
-        extractor: Some("facebook".to_string()),
-        extractor_key: Some("Facebook".to_string()),
-        is_live: Some(false),
-        formats,
-        ..Default::default()
-    })
+    Some(build_facebook_photo_metadata(
+        photos,
+        fallback_id,
+        normalized_url,
+        raw_title,
+        &headers,
+    ))
 }
 
 // ============================================================================
@@ -3376,7 +3489,8 @@ fn fetch_pinterest_fast_blocking(
     {
         if resp.status().as_u16() == 200 {
             if let Some(body) = read_body_limited(resp, 2 * 1024 * 1024) {
-                if let Some(meta) = parse_pinterest_pin_json(&body, &pin_id, &effective_url) {
+                if let Some(mut meta) = parse_pinterest_pin_json(&body, &pin_id, &effective_url) {
+                    verify_and_upgrade_pinterest_photos(agent, &mut meta);
                     return Some(meta);
                 }
             }
@@ -3453,28 +3567,126 @@ pub fn parse_pinterest_html(
     })
 }
 
-fn extract_pinterest_image_obj(images: &Value) -> Option<(String, Option<u32>, Option<u32>)> {
-    let chosen = images
-        .get("orig")
-        .or_else(|| images.get("originals"))
-        .or_else(|| images.get("736x"))
-        .or_else(|| images.get("564x"))?;
-    let url = chosen
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
-    let w = chosen
-        .get("width")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .map(|v| v as u32);
-    let h = chosen
-        .get("height")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .map(|v| v as u32);
-    Some((url.to_string(), w, h))
+fn is_non_standard_photo_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    let path = low.split('?').next().unwrap_or(&low);
+    path.ends_with(".heic") || path.ends_with(".heif") || path.ends_with(".avif")
+}
+
+fn rewrite_pinimg_size_jpeg(url: &str, size_bucket: &str) -> Option<String> {
+    let prefix = "https://i.pinimg.com/";
+    let rest = url.strip_prefix(prefix)?;
+    let (_, tail) = rest.split_once('/')?;
+    let stem = tail.rsplit_once('.').map(|(s, _)| s).unwrap_or(tail);
+    Some(format!("{prefix}{size_bucket}/{stem}.jpg"))
+}
+
+fn head_image_is_decodable_200(agent: &ureq::Agent, url: &str) -> bool {
+    let Ok(resp) = agent
+        .head(url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .call()
+    else {
+        return false;
+    };
+    if resp.status().as_u16() != 200 {
+        return false;
+    }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !(ct.contains("heic") || ct.contains("heif") || ct.contains("avif"))
+}
+
+/// Memverifikasi URL foto Pinterest agar tautan `/originals/...jpg` palsu (HTTP 403 pada Pin
+/// unggahan HEIC) langsung dialihkan ke JPEG HD `1200x` / `736x` yang aktif.
+fn verify_and_upgrade_pinterest_photos(agent: &ureq::Agent, meta: &mut RawYtDlpMetadata) {
+    let mut updated_first: Option<String> = None;
+    for fmt in &mut meta.formats {
+        if fmt.vcodec.as_deref() != Some("image") {
+            continue;
+        }
+        let Some(cur_url) = fmt.url.clone() else {
+            continue;
+        };
+        if !cur_url.starts_with("https://i.pinimg.com/") {
+            continue;
+        }
+
+        let resolved_url = if cur_url.contains("/originals/") {
+            if head_image_is_decodable_200(agent, &cur_url) {
+                cur_url
+            } else if let Some(u1200) = rewrite_pinimg_size_jpeg(&cur_url, "1200x")
+                .filter(|u| head_image_is_decodable_200(agent, u))
+            {
+                u1200
+            } else if let Some(u736) = rewrite_pinimg_size_jpeg(&cur_url, "736x")
+                .filter(|u| head_image_is_decodable_200(agent, u))
+            {
+                u736
+            } else {
+                cur_url
+            }
+        } else if cur_url.contains("/736x/") {
+            rewrite_pinimg_size_jpeg(&cur_url, "1200x")
+                .filter(|u| head_image_is_decodable_200(agent, u))
+                .unwrap_or(cur_url)
+        } else {
+            cur_url
+        };
+
+        fmt.ext = Some(infer_image_ext(&resolved_url).to_string());
+        if updated_first.is_none() {
+            updated_first = Some(resolved_url.clone());
+        }
+        fmt.url = Some(resolved_url);
+    }
+
+    if let Some(first) = updated_first {
+        meta.thumbnail = Some(first);
+    }
+}
+
+fn extract_pinterest_image_obj(
+    images: &Value,
+    skip_originals: bool,
+) -> Option<(String, Option<u32>, Option<u32>)> {
+    let keys: &[&str] = if skip_originals {
+        &["1200x", "736x", "750x", "564x"]
+    } else {
+        &["orig", "originals", "1200x", "736x", "750x", "564x"]
+    };
+    for key in keys {
+        let Some(chosen) = images.get(*key) else {
+            continue;
+        };
+        let Some(url) = chosen
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| {
+                (u.starts_with("https://") || u.starts_with("http://"))
+                    && !is_non_standard_photo_url(u)
+            })
+        else {
+            continue;
+        };
+        let w = chosen
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        let h = chosen
+            .get("height")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32);
+        return Some((url.to_string(), w, h));
+    }
+    None
 }
 
 fn collect_pinterest_video_list(
@@ -3559,16 +3771,19 @@ pub fn parse_pinterest_pin_json(
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), BROWSER_USER_AGENT.to_string());
 
+    let orig_is_non_std = data
+        .get("images")
+        .and_then(|imgs| imgs.get("orig").or_else(|| imgs.get("originals")))
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .is_some_and(is_non_standard_photo_url);
+
     let mut formats = Vec::new();
     let mut best_duration: Option<f64> = None;
     let mut best_thumb: Option<String> = data
         .get("images")
-        .and_then(|imgs| imgs.get("orig").or_else(|| imgs.get("736x")))
-        .and_then(|img| img.get("url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("http"))
-        .map(ToString::to_string);
+        .and_then(|imgs| extract_pinterest_image_obj(imgs, orig_is_non_std))
+        .map(|(url, _, _)| url);
 
     if let Some(vl) = data
         .get("videos")
@@ -3627,7 +3842,7 @@ pub fn parse_pinterest_pin_json(
                 if let Some(img) = page
                     .get("image")
                     .and_then(|i| i.get("images"))
-                    .and_then(extract_pinterest_image_obj)
+                    .and_then(|imgs| extract_pinterest_image_obj(imgs, orig_is_non_std))
                 {
                     if !seen_urls.contains(&img.0) {
                         seen_urls.push(img.0.clone());
@@ -3640,7 +3855,7 @@ pub fn parse_pinterest_pin_json(
                         if let Some(img) = block
                             .get("image")
                             .and_then(|i| i.get("images"))
-                            .and_then(extract_pinterest_image_obj)
+                            .and_then(|imgs| extract_pinterest_image_obj(imgs, orig_is_non_std))
                         {
                             if !seen_urls.contains(&img.0) {
                                 seen_urls.push(img.0.clone());
@@ -3653,7 +3868,10 @@ pub fn parse_pinterest_pin_json(
         }
 
         if pin_photos.is_empty() {
-            if let Some(img) = data.get("images").and_then(extract_pinterest_image_obj) {
+            if let Some(img) = data
+                .get("images")
+                .and_then(|imgs| extract_pinterest_image_obj(imgs, orig_is_non_std))
+            {
                 pin_photos.push(img);
             }
         }
@@ -3742,16 +3960,40 @@ pub fn parse_pinterest_pin_json(
 fn fetch_threads_fast_blocking(
     agent: &ureq::Agent,
     parsed: &ParsedPlatformUrl,
+    proxy_url: Option<&str>,
 ) -> Option<RawYtDlpMetadata> {
+    let target_url = if parsed.is_short_link {
+        let is_canonical = |u: &str| parse_threads_url(u).is_some_and(|p| !p.is_short_link);
+        // Tautan `/share/<code>` Threads mengembalikan 302 Location secara instan saat diminta
+        // dengan User-Agent OpenGraph crawler standar, lalu dinormalisasi ke `/@user/post/<code>`.
+        let resolved = resolve_redirect_url_with_ua(
+            &parsed.normalized_url,
+            proxy_url,
+            "facebookexternalhit/1.1",
+            5,
+            is_canonical,
+        )
+        .or_else(|| resolve_redirect_url_fast(&parsed.normalized_url, proxy_url, 5, is_canonical));
+        resolved
+            .as_deref()
+            .and_then(parse_threads_url)
+            .map(|p| p.normalized_url)
+            .unwrap_or_else(|| parsed.normalized_url.clone())
+    } else {
+        parsed.normalized_url.clone()
+    };
+
     for ua in [BROWSER_USER_AGENT, MOBILE_BROWSER_USER_AGENT] {
         let Ok(resp) = agent
-            .get(&parsed.normalized_url)
+            .get(&target_url)
             .header("User-Agent", ua)
             .header(
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
             .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document")
             .call()
         else {
             continue;
@@ -3762,7 +4004,7 @@ fn fetch_threads_fast_blocking(
         let Some(html) = read_body_limited(resp, MAX_SOCIAL_HTML_BYTES) else {
             continue;
         };
-        if let Some((meta, _)) = parse_public_threads_html(&html, &parsed.normalized_url) {
+        if let Some((meta, _)) = parse_public_threads_html(&html, &target_url) {
             return Some(meta);
         }
     }
@@ -4453,5 +4695,131 @@ mod tests {
             Some("https://scontent.xx.fbcdn.net/v/foto_gunung_1.jpg")
         );
         assert_eq!(raw_fb.formats[1].resolution.as_deref(), Some("Foto 2/2"));
+    }
+
+    #[test]
+    fn fixes_facebook_og_image_alt_entities_album_scoping_and_pinterest_heic() {
+        // 1. Facebook video: `og:image:alt` muncul sebelum `og:image`, judul memuat `&#xb7;`
+        let fb_vid_html = r#"<html><head>
+            <meta property="og:title" content="56K views &#xb7; 291 reactions | Resep simpel | Facebook" />
+            <meta property="og:image:alt" content="56K views &#xb7; 291 reactions | Resep simpel" />
+            <meta property="og:image" content="https://scontent-cgk2-1.xx.fbcdn.net/v/thumb_ok.jpg" />
+        </head><body>
+            "browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/v\/hd.mp4"
+        </body></html>"#;
+        let fb_vid = parse_facebook_html(
+            fb_vid_html,
+            "1KKNEk9EZC",
+            "https://www.facebook.com/share/v/1KKNEk9EZC/",
+        )
+        .expect("video Facebook harus terbaca");
+        assert_eq!(
+            fb_vid.thumbnail.as_deref(),
+            Some("https://scontent-cgk2-1.xx.fbcdn.net/v/thumb_ok.jpg")
+        );
+        assert_eq!(
+            fb_vid.title.as_deref(),
+            Some("56K views · 291 reactions | Resep simpel")
+        );
+
+        // 2. Facebook album foto: Reels rekomendasi di bawah halaman tidak boleh menimpa foto utama
+        let fb_album_html = r#"<html><head><meta property="og:title" content="Pesona Lombok"/></head><body>
+            {"post_id":"1012510524435015","attachments":[{"media":{"__typename":"Photo"},"sub":[{"viewer_image":{"height":1440,"width":1080,"uri":"https:\/\/scontent-cgk2-2.xx.fbcdn.net\/v\/rinjani1.jpg"}},{"viewer_image":{"height":1440,"width":1080,"uri":"https:\/\/scontent-cgk2-2.xx.fbcdn.net\/v\/rinjani2.jpg"}}]}]}
+            {"recommended_reel":{"browser_native_hd_url":"https:\/\/video.xx.fbcdn.net\/v\/unrelated_reel.mp4"}}
+        </body></html>"#;
+        let fb_album = parse_facebook_html(
+            fb_album_html,
+            "1012510524435015",
+            "https://www.facebook.com/100070282292775/posts/1012510524435015/",
+        )
+        .expect("album foto Facebook harus tetap terbaca sebagai foto");
+        assert_eq!(fb_album.ext.as_deref(), Some("jpg"));
+        assert_eq!(fb_album.formats.len(), 2);
+        assert_eq!(fb_album.formats[0].vcodec.as_deref(), Some("image"));
+
+        // 3. Pinterest Pin HEIC + story_pin_data: lewati `/originals/...jpg` palsu (403) -> pakai `736x` JPG
+        let pin_heic_json = r#"{
+            "resource_response": {
+                "data": {
+                    "id": "1134907174878292526",
+                    "title": "Tech girlie",
+                    "images": {
+                        "orig": { "url": "https://i.pinimg.com/originals/dc/44/10/abc.heic", "width": 3024, "height": 4032 },
+                        "736x": { "url": "https://i.pinimg.com/736x/dc/44/10/abc.jpg", "width": 736, "height": 981 }
+                    },
+                    "story_pin_data": {
+                        "pages": [{
+                            "image": {
+                                "images": {
+                                    "originals": { "url": "https://i.pinimg.com/originals/dc/44/10/abc.jpg", "width": 3024, "height": 4032 },
+                                    "736x": { "url": "https://i.pinimg.com/736x/dc/44/10/abc.jpg", "width": 736, "height": 981 }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }"#;
+        let pin = parse_pinterest_pin_json(
+            pin_heic_json,
+            "1134907174878292526",
+            "https://www.pinterest.com/pin/1134907174878292526/",
+        )
+        .expect("Pin HEIC Pinterest harus fallback aman ke JPEG");
+        assert_eq!(
+            pin.formats[0].url.as_deref(),
+            Some("https://i.pinimg.com/736x/dc/44/10/abc.jpg")
+        );
+        assert_eq!(
+            pin.thumbnail.as_deref(),
+            Some("https://i.pinimg.com/736x/dc/44/10/abc.jpg")
+        );
+    }
+
+    #[test]
+    fn x_estimated_bitrate_size_does_not_set_exact_range_filesize() {
+        let sample = r#"{
+            "code": 200,
+            "tweet": {
+                "id": "2136854562275209229",
+                "text": "Demo clip",
+                "author": { "screen_name": "BigName_Miracle", "name": "Miracle" },
+                "media": {
+                    "videos": [{
+                        "duration": 22.3,
+                        "width": 720,
+                        "height": 1280,
+                        "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                        "variants": [{
+                            "bitrate": 2176000,
+                            "content_type": "video/mp4",
+                            "url": "https://video.twimg.com/amplify_video/1/vid/avc1/720x1280/demo.mp4"
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let parsed =
+            detect_platform_url("https://x.com/BigName_Miracle/status/2136854562275209229")
+                .unwrap();
+        let raw = parse_fxtwitter_api_json(sample, "2136854562275209229", &parsed.normalized_url)
+            .expect("fxtwitter video");
+        let media = normalize_media_info(&raw, &parsed);
+        assert!(media.formats[0].filesize_bytes.is_some());
+        assert_eq!(media.formats[0].exact_filesize_bytes, None);
+
+        let catalog = build_structured_quality_catalog(&media);
+        let plan = catalog.videos[0]
+            .direct_plan
+            .as_ref()
+            .expect("direct plan exists");
+        match &plan.mode {
+            crate::core::engine::fast_download::FastDownloadMode::SingleStream {
+                stream, ..
+            } => {
+                assert_eq!(stream.filesize_bytes, None);
+            }
+            other => panic!("expected SingleStream, got {other:?}"),
+        }
     }
 }

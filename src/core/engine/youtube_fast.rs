@@ -12,8 +12,10 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::core::engine::metadata::{RawYtDlpFormat, RawYtDlpMetadata, RawYtDlpSubtitleTrack};
+use crate::core::engine::playlist::extract_yt_initial_data_json;
 use crate::core::http::build_http_agent;
 
 const YOUTUBE_PLAYER_ENDPOINT: &str =
@@ -689,6 +691,243 @@ fn parse_mime_and_codecs(mime: &str) -> Option<(String, String, String)> {
     }
 }
 
+fn collect_yt_json_by_key<'a>(node: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(v) = map.get(key) {
+                out.push(v);
+                return;
+            }
+            for child in map.values() {
+                collect_yt_json_by_key(child, key, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_yt_json_by_key(item, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_yt_runs_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.get("simpleText").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let t = joined.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Mengubah URL gambar `yt3.ggpht.com` / `googleusercontent.com` yang memakai flag WebP (`-rw`)
+/// menjadi JPEG asli resolusi penuh agar langsung kompatibel dengan semua galeri.
+fn prefer_yt_native_jpeg_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.contains("ggpht.com/") || trimmed.contains("googleusercontent.com/") {
+        if trimmed.contains("-rw-nd-v1") {
+            return trimmed.replace("-rw-nd-v1", "-nd-v1");
+        }
+        if let Some(stripped) = trimmed.strip_suffix("-rw") {
+            return stripped.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Mem-parsing HTML halaman Postingan Komunitas YouTube (`/post/<id>`) menjadi `RawYtDlpMetadata`
+/// berisi satu atau beberapa foto HD (`backstageImageRenderer` / `postMultiImageRenderer`).
+pub fn parse_youtube_community_post_html(
+    html: &str,
+    post_id: &str,
+    normalized_url: &str,
+) -> Option<RawYtDlpMetadata> {
+    let json_str = extract_yt_initial_data_json(html)?;
+    let root: Value = serde_json::from_str(json_str).ok()?;
+
+    let mut posts = Vec::new();
+    collect_yt_json_by_key(&root, "backstagePostRenderer", &mut posts);
+    let post = posts.first().copied()?;
+
+    let author = post.get("authorText").and_then(extract_yt_runs_text);
+    let content_text = post
+        .get("contentText")
+        .and_then(extract_yt_runs_text)
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(ToString::to_string)
+        });
+
+    let attachment = post.get("backstageAttachment")?;
+    let mut img_renderers = Vec::new();
+    collect_yt_json_by_key(attachment, "backstageImageRenderer", &mut img_renderers);
+
+    let mut photos: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    for img in img_renderers {
+        let Some(thumbs) = img.pointer("/image/thumbnails").and_then(Value::as_array) else {
+            continue;
+        };
+        let best = thumbs
+            .iter()
+            .filter_map(|t| {
+                let u = t.get("url").and_then(Value::as_str).map(str::trim)?;
+                if !(u.starts_with("https://") || u.starts_with("http://")) {
+                    return None;
+                }
+                let w = t.get("width").and_then(Value::as_u64).map(|v| v as u32);
+                let h = t.get("height").and_then(Value::as_u64).map(|v| v as u32);
+                let area = u64::from(w.unwrap_or(0)) * u64::from(h.unwrap_or(0));
+                Some((area, u, w, h))
+            })
+            .max_by_key(|(area, _, _, _)| *area);
+
+        if let Some((_, raw_u, w, h)) = best {
+            let jpeg_url = prefer_yt_native_jpeg_url(raw_u);
+            if !photos.iter().any(|(u, _, _)| u == &jpeg_url) {
+                photos.push((jpeg_url, w, h));
+            }
+        }
+    }
+
+    if photos.is_empty() {
+        return None;
+    }
+
+    let mut headers = HashMap::new();
+    headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
+    );
+
+    let total = photos.len();
+    let thumbnail = Some(photos[0].0.clone());
+    let formats: Vec<RawYtDlpFormat> = photos
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (url, w, h))| {
+            let note = if total > 1 {
+                format!("Foto {}/{total}", idx + 1)
+            } else {
+                "Foto asli".to_string()
+            };
+            RawYtDlpFormat {
+                format_id: format!("yt-post-photo-{}", idx + 1),
+                ext: Some("jpg".to_string()),
+                protocol: Some("https".to_string()),
+                format_note: Some(note.clone()),
+                resolution: Some(note),
+                width: w,
+                height: h,
+                vcodec: Some("image".to_string()),
+                acodec: Some("none".to_string()),
+                url: Some(url),
+                http_headers: headers.clone(),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let title = content_text.or_else(|| {
+        author
+            .as_deref()
+            .map(|a| format!("Postingan YouTube {a}"))
+            .or_else(|| Some("Postingan Komunitas YouTube".to_string()))
+    });
+
+    Some(RawYtDlpMetadata {
+        id: post_id.to_string(),
+        title,
+        webpage_url: Some(normalized_url.to_string()),
+        original_url: Some(normalized_url.to_string()),
+        uploader: author.clone(),
+        channel: author,
+        duration: None,
+        thumbnail,
+        ext: Some("jpg".to_string()),
+        extractor: Some("youtube".to_string()),
+        extractor_key: Some("Youtube".to_string()),
+        is_live: Some(false),
+        formats,
+        ..Default::default()
+    })
+}
+
+/// Mengambil metadata foto Postingan Komunitas YouTube (`/post/<id>`) murni Rust.
+pub async fn fetch_youtube_community_post_fast(
+    post_id: &str,
+    normalized_url: &str,
+    proxy_url: Option<&str>,
+) -> Option<RawYtDlpMetadata> {
+    let pid = post_id.trim().to_string();
+    if pid.is_empty() {
+        return None;
+    }
+    let norm_url = normalized_url.to_string();
+    let proxy_owned = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let agent = match proxy_owned.as_deref() {
+            Some(p) => build_http_agent(Some(p), Duration::from_secs(10)),
+            None => build_http_agent(None, Duration::from_secs(10)),
+        };
+        let resp = agent
+            .get(&norm_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() != 200 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        resp.into_body()
+            .as_reader()
+            .take(5 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+        let html = String::from_utf8_lossy(&buf);
+        if let Some(meta) = parse_youtube_community_post_html(&html, &pid, &norm_url) {
+            return Some(meta);
+        }
+        // Bila Postingan Komunitas melampirkan video YouTube (bukan foto), ikuti videoId-nya
+        let json_str = extract_yt_initial_data_json(&html)?;
+        let root: Value = serde_json::from_str(json_str).ok()?;
+        let mut posts = Vec::new();
+        collect_yt_json_by_key(&root, "backstagePostRenderer", &mut posts);
+        let attached_vid = posts
+            .first()
+            .and_then(|p| p.pointer("/backstageAttachment/videoRenderer/videoId"))
+            .and_then(Value::as_str)
+            .filter(|v| is_valid_youtube_video_id(v))?;
+        let watch_url = format!("https://www.youtube.com/watch?v={attached_vid}");
+        fetch_youtube_metadata_fast_blocking(attached_vid, &watch_url, proxy_owned.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +1068,81 @@ mod tests {
             parse_youtube_player_json(live, "vv1iZFaOoXA", "https://youtu.be/vv1iZFaOoXA")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_youtube_community_post_multi_photo_and_prefers_native_jpeg() {
+        let data = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "itemSectionRenderer": {
+                                            "contents": [{
+                                                "backstagePostThreadRenderer": {
+                                                    "post": {
+                                                        "backstagePostRenderer": {
+                                                            "authorText": { "runs": [{ "text": "HIROWIBU" }] },
+                                                            "contentText": { "runs": [{ "text": "Meme sore hari\nBaris kedua" }] },
+                                                            "backstageAttachment": {
+                                                                "postMultiImageRenderer": {
+                                                                    "images": [
+                                                                        {
+                                                                            "backstageImageRenderer": {
+                                                                                "image": {
+                                                                                    "thumbnails": [
+                                                                                        { "url": "https://yt3.ggpht.com/abc=s288-rw-nd-v1", "width": 288, "height": 288 },
+                                                                                        { "url": "https://yt3.ggpht.com/abc=s1080-c-fcrop64=1,0000-rw-nd-v1", "width": 1080, "height": 1080 }
+                                                                                    ]
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        {
+                                                                            "backstageImageRenderer": {
+                                                                                "image": {
+                                                                                    "thumbnails": [
+                                                                                        { "url": "https://yt3.ggpht.com/def=s2048-c-fcrop64=1,0000-rw-nd-v1", "width": 2048, "height": 2048 }
+                                                                                    ]
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let html = format!(
+            "<!doctype html><html><body><script>var ytInitialData = {data};</script></body></html>"
+        );
+
+        let meta = parse_youtube_community_post_html(
+            &html,
+            "UgkxYyKJaMm1xNGR_mxFsgX2B1Q982OFfW3m",
+            "https://www.youtube.com/post/UgkxYyKJaMm1xNGR_mxFsgX2B1Q982OFfW3m",
+        )
+        .expect("community post multi-image must parse");
+        assert_eq!(meta.title.as_deref(), Some("Meme sore hari"));
+        assert_eq!(meta.uploader.as_deref(), Some("HIROWIBU"));
+        assert_eq!(meta.formats.len(), 2);
+        assert_eq!(
+            meta.formats[0].url.as_deref(),
+            Some("https://yt3.ggpht.com/abc=s1080-c-fcrop64=1,0000-nd-v1")
+        );
+        assert_eq!(meta.formats[1].width, Some(2048));
     }
 
     #[tokio::test]
