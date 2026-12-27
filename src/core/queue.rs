@@ -9,7 +9,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::core::dependencies::{cached_binary_in_path, find_binary_in_path, YT_DLP_BINARY};
 use crate::core::engine::download::{build_download_args, DownloadCommandOptions};
-use crate::core::engine::fast_download::FastDownloadPlan;
+use crate::core::engine::fast_download::{
+    prewarm_cdn_connections, FastDownloadMode, FastDownloadPlan,
+};
 use crate::core::engine::formats::{normalize_media_info, resolve_fast_plan_from_formats};
 use crate::core::engine::runner::{
     generate_task_id, run_download_with_binary_cancellable, CancelHandle, CancelToken,
@@ -277,6 +279,8 @@ struct QueueTaskRecord {
     generation: u64,
     /// Handle pembatalan aktif untuk percobaan yang sedang menunggu/berjalan.
     cancel_handle: Option<CancelHandle>,
+    /// Penanda bahwa pra-resolusi URL stream episode berikutnya sudah dipicu di latar belakang.
+    prefetch_started: bool,
 }
 
 struct QueueInner {
@@ -377,6 +381,75 @@ impl Drop for ManagedQueuePermit {
     }
 }
 
+/// Memicu pra-resolusi URL stream langsung + pemanasan 2 soket CDN untuk 1 tugas `Queued`
+/// berikutnya di latar belakang agar transisi antar-episode playlist berlangsung < 20 ms tanpa jeda.
+fn trigger_next_queued_prefetch(state: Arc<Mutex<QueueInner>>) {
+    let candidate = {
+        let mut inner = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .tasks
+            .iter_mut()
+            .find(|r| {
+                r.task.status == DownloadStatus::Queued
+                    && !r.prefetch_started
+                    && is_jit_fast_eligible(&r.options)
+            })
+            .map(|r| {
+                r.prefetch_started = true;
+                (r.task.id.clone(), r.generation, r.options.clone())
+            })
+    };
+
+    let Some((next_id, next_gen, next_opts)) = candidate else {
+        return;
+    };
+
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let (_h, mut dummy_cancel) = CancelToken::new_pair();
+        let Some(plan) = resolve_jit_fast_plan(&next_opts, &mut dummy_cancel).await else {
+            return;
+        };
+
+        // Panaskan koneksi CDN di latar belakang sementara episode aktif masih berjalan
+        let prewarm_target = match &plan.mode {
+            FastDownloadMode::SingleStream { stream, .. } => {
+                Some((stream.url.clone(), stream.http_headers.clone()))
+            }
+            FastDownloadMode::DualStreamRemux { video, .. } => {
+                Some((video.url.clone(), video.http_headers.clone()))
+            }
+            FastDownloadMode::AudioTranscode { audio, .. } => {
+                Some((audio.url.clone(), audio.http_headers.clone()))
+            }
+            FastDownloadMode::PhotoAlbum { .. } => None,
+        };
+        if let Some((url, headers)) = prewarm_target {
+            let proxy = next_opts.proxy_url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                prewarm_cdn_connections(&url, &headers, proxy.as_deref());
+            })
+            .await;
+        }
+
+        let mut inner = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = inner.find_record_mut(&next_id) {
+            if record.generation == next_gen
+                && record.task.status == DownloadStatus::Queued
+                && record.options.direct_plan.is_none()
+            {
+                record.options.direct_plan = Some(plan);
+            }
+        }
+    });
+}
+
 /// Sink jembatan yang memperbarui state `Arc<Mutex<QueueInner>>` secara thread-safe
 /// lalu meneruskan event ke sink tujuan (Tauri Emitter atau test recorder)
 /// tanpa pernah menahan lock `Mutex` saat memanggil callback eksternal.
@@ -384,6 +457,7 @@ struct QueueBridgeSink {
     state: Arc<Mutex<QueueInner>>,
     downstream: Arc<dyn QueueEventSink>,
     generation: u64,
+    enable_jit_lookahead: bool,
 }
 
 impl DownloadEventSink for QueueBridgeSink {
@@ -467,8 +541,16 @@ impl DownloadEventSink for QueueBridgeSink {
         };
 
         if let Some(snapshot) = snapshot_to_emit {
+            let trigger_prefetch = self.enable_jit_lookahead
+                && matches!(
+                    event.status,
+                    DownloadStatus::Downloading | DownloadStatus::Muxing
+                );
             self.downstream.on_status(event);
             self.downstream.on_queue_updated(snapshot);
+            if trigger_prefetch {
+                trigger_next_queued_prefetch(Arc::clone(&self.state));
+            }
         }
     }
 
@@ -505,6 +587,7 @@ pub struct DownloadQueueManager {
     state: Arc<Mutex<QueueInner>>,
     semaphore: Arc<Semaphore>,
     executor: Arc<dyn QueueTaskExecutor>,
+    enable_jit_lookahead: bool,
 }
 
 impl Default for DownloadQueueManager {
@@ -521,7 +604,9 @@ impl DownloadQueueManager {
 
     /// Membuat manajer antrean dengan batas paralelisme kustom (di-clamp ke `1..=6`).
     pub fn with_concurrency(max_concurrency: usize) -> Self {
-        Self::with_executor(max_concurrency, Arc::new(YtDlpQueueExecutor))
+        let mut mgr = Self::with_executor(max_concurrency, Arc::new(YtDlpQueueExecutor));
+        mgr.enable_jit_lookahead = true;
+        mgr
     }
 
     /// Membuat manajer antrean dengan eksekutor kustom (dipakai untuk unit/integration testing).
@@ -531,6 +616,7 @@ impl DownloadQueueManager {
             state: Arc::new(Mutex::new(QueueInner::new(effective))),
             semaphore: Arc::new(Semaphore::new(effective)),
             executor,
+            enable_jit_lookahead: false,
         }
     }
 
@@ -640,6 +726,7 @@ impl DownloadQueueManager {
                 options: spec.options.clone(),
                 generation,
                 cancel_handle: Some(cancel_handle),
+                prefetch_started: false,
             });
             inner.build_snapshot()
         };
@@ -776,6 +863,7 @@ impl DownloadQueueManager {
             let (cancel_handle, cancel_token) = CancelToken::new_pair();
             record.generation = record.generation.saturating_add(1);
             record.cancel_handle = Some(cancel_handle);
+            record.prefetch_started = false;
             record.task.status = DownloadStatus::Queued;
             record.task.progress = None;
             record.task.output_path = None;
@@ -878,6 +966,7 @@ impl DownloadQueueManager {
         let state = Arc::clone(&self.state);
         let semaphore = Arc::clone(&self.semaphore);
         let executor = Arc::clone(&self.executor);
+        let enable_jit_lookahead = self.enable_jit_lookahead;
 
         let future = async move {
             let mut wait_cancel = cancel_token.clone();
@@ -894,8 +983,9 @@ impl DownloadQueueManager {
 
             let _managed_permit = ManagedQueuePermit::new(permit, Arc::clone(&state));
 
-            // Pastikan tugas belum dibatalkan saat bersamaan dengan diperolehnya permit.
-            let should_execute = {
+            // Ambil opsi terbaru dari state (sudah termasuk `direct_plan` hasil lookahead bila siap)
+            // dan pastikan tugas belum dibatalkan saat bersamaan dengan diperolehnya permit.
+            let latest_options = {
                 let inner = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -903,26 +993,37 @@ impl DownloadQueueManager {
                     .tasks
                     .iter()
                     .find(|record| record.task.id == task_id)
-                    .map(|record| {
+                    .filter(|record| {
                         record.generation == generation
                             && !is_terminal_status(record.task.status)
                             && !cancel_token.is_cancelled()
                     })
-                    .unwrap_or(false)
+                    .map(|record| record.options.clone())
             };
 
-            if !should_execute {
+            let Some(effective_options) = latest_options else {
                 return;
+            };
+            let _ = &options;
+
+            if enable_jit_lookahead {
+                trigger_next_queued_prefetch(Arc::clone(&state));
             }
 
             let bridge_sink = QueueBridgeSink {
                 state: Arc::clone(&state),
                 downstream: Arc::clone(&sink),
                 generation,
+                enable_jit_lookahead,
             };
 
             let outcome = executor
-                .execute(&task_id, &options, &bridge_sink, cancel_token.clone())
+                .execute(
+                    &task_id,
+                    &effective_options,
+                    &bridge_sink,
+                    cancel_token.clone(),
+                )
                 .await;
 
             // Pengaman: pastikan tugas selalu berakhir di status terminal walau eksekutor

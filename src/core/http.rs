@@ -76,17 +76,18 @@ pub fn build_http_agent(proxy_url: Option<&str>, timeout: Duration) -> ureq::Age
     finalize_agent(builder)
 }
 
-/// Membangun `ureq::Agent` throughput ekstrem untuk mesin unduhan paralel (16 koneksi Keep-Alive
-/// per host CDN, `TCP_NODELAY`, timeout per-read agar berkas besar tidak terputus).
+/// Membangun `ureq::Agent` throughput ekstrem untuk mesin unduhan paralel (24 koneksi Keep-Alive
+/// per host CDN, `TCP_NODELAY`, timeout per-read cepat 12 detik agar soket macet di sinyal lemah
+/// segera diganti tanpa menunggu lama).
 pub fn build_high_throughput_agent(proxy_url: Option<&str>) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .no_delay(true)
-        .max_idle_connections(24)
-        .max_idle_connections_per_host(16)
-        .max_idle_age(Duration::from_secs(15))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(25)))
+        .max_idle_connections(32)
+        .max_idle_connections_per_host(24)
+        .max_idle_age(Duration::from_secs(20))
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(12)))
         .max_redirects(5)
         .user_agent(USER_AGENT);
 
