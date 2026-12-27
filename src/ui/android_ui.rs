@@ -17,8 +17,8 @@ use egui::epaint::RectShape;
 use egui::scroll_area::{ScrollBarVisibility, ScrollSource};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    pos2, vec2, Align, Align2, Area, Color32, ColorImage, Context, CornerRadius, FontId, Frame, Id,
-    Key, LayerId, Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    pos2, vec2, Align, Area, Color32, ColorImage, Context, CornerRadius, FontId, Frame, Id, Key,
+    LayerId, Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, Ui,
 };
 use flate2::read::ZlibDecoder;
@@ -1694,8 +1694,8 @@ fn show_platform_chip_strip(
 /// Bilah input bawah permanen dengan dua blok terpisah:
 /// 1) Baris chip pemilih platform (`Auto`, `TikTok`, `YouTube`, `Facebook`, `Instagram`,
 ///    `Threads`, `X`, `Pinterest`) mengambang lepas di atas latar doodle.
-/// 2) Kartu kotak input permanen bersih di bawahnya (ikon tautan + input `16 px` +
-///    tombol `Tempel` di kiri dan tombol aksi utama `Unduh` di kanan).
+/// 2) Kapsul kotak input satu baris yang ramping di bawahnya (ikon tautan + input +
+///    tombol `Tempel` sejajar di kanan yang langsung menempel & membuka opsi unduhan).
 #[allow(clippy::too_many_arguments)]
 fn show_persistent_composer(
     ui: &mut Ui,
@@ -1727,25 +1727,30 @@ fn show_persistent_composer(
         Stroke::new(1.0_f32, colors.composer_border)
     };
 
-    // 2. Kartu composer permanen terpisah di bawah chip platform
+    // 2. Kapsul composer satu baris ramping di bawah chip platform
+    let card_radius = if live_detected.is_some() { 22 } else { 28 };
     Frame::NONE
         .fill(colors.composer_bg)
         .stroke(border_stroke)
-        .corner_radius(CornerRadius::same(22))
+        .corner_radius(CornerRadius::same(card_radius))
         .inner_margin(Margin {
-            left: 14,
-            right: 10,
-            top: 10,
-            bottom: 10,
+            left: 12,
+            right: 6,
+            top: 6,
+            bottom: 6,
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
 
-            // Baris 1 kartu: Ikon rantai + input tautan (font 16 px) + tombol bersihkan `x` 44x44
+            // Baris tunggal: Ikon tautan + kolom input + tombol bersihkan opsional + tombol Tempel kanan
             let hint_str = platform_placeholder(visual.selected_platform);
+            let paste_btn_w = 76.0_f32;
+            let clear_reserve = if url_text.is_empty() { 0.0 } else { 50.0 };
+            let right_reserve = paste_btn_w + clear_reserve + 6.0;
+
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (link_rect, _) = ui.allocate_exact_size(vec2(18.0, 44.0), Sense::hover());
                 paint_link_icon(
                     ui.painter(),
@@ -1753,14 +1758,14 @@ fn show_persistent_composer(
                     colors.placeholder,
                 );
 
-                let clear_reserve = if url_text.is_empty() { 4.0 } else { 50.0 };
-                let edit_w = (ui.available_width() - clear_reserve).max(110.0);
+                let edit_w = (ui.available_width() - right_reserve).max(96.0);
+                let prev_len = url_text.len();
                 let resp = ui.add(
                     TextEdit::singleline(url_text)
                         .id_salt("simpan_android_url_input")
-                        .font(FontId::proportional(16.0))
+                        .font(FontId::proportional(14.5))
                         .text_color(colors.text_primary)
-                        .hint_text(RichText::new(hint_str).size(16.0).color(colors.placeholder))
+                        .hint_text(RichText::new(hint_str).size(14.5).color(colors.placeholder))
                         .frame(false)
                         .vertical_align(Align::Center)
                         .min_size(vec2(edit_w, 44.0))
@@ -1773,9 +1778,17 @@ fn show_persistent_composer(
                         .data_mut(|d| d.insert_temp(Id::new(ANDROID_REOPEN_IME_KEY), true));
                 }
 
-                if resp.changed() && has_multiple_url_lines(url_text) {
-                    let captured = std::mem::take(url_text);
-                    *toolbar_action = ToolbarAction::OpenBatchWithText(captured);
+                if resp.changed() {
+                    if has_multiple_url_lines(url_text) {
+                        let captured = std::mem::take(url_text);
+                        *toolbar_action = ToolbarAction::OpenBatchWithText(captured);
+                    } else if !is_inspecting
+                        && url_text.len() >= prev_len.saturating_add(8)
+                        && crate::core::platform::parse_supported_url(url_text).is_some()
+                    {
+                        // Tautan valid ditempel langsung dari keyboard: buka opsi unduhan otomatis
+                        *toolbar_action = ToolbarAction::InspectUrl;
+                    }
                 }
 
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !is_inspecting {
@@ -1796,9 +1809,75 @@ fn show_persistent_composer(
                 {
                     *toolbar_action = ToolbarAction::ClearUrl;
                 }
+
+                // Tombol Tempel sejajar di sisi kanan (target sentuh 76x44 dp, pil konsentris 38 dp)
+                let (paste_hit, paste_resp) = ui.allocate_exact_size(
+                    vec2(paste_btn_w, 44.0),
+                    if is_inspecting {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    },
+                );
+                if ui.is_rect_visible(paste_hit) {
+                    let pill = Rect::from_center_size(paste_hit.center(), vec2(paste_btn_w, 38.0));
+                    let fill = if !is_inspecting && paste_resp.is_pointer_button_down_on() {
+                        colors.circle_pressed
+                    } else {
+                        colors.circle_bg
+                    };
+                    let stroke = if is_inspecting {
+                        Stroke::new(1.0_f32, colors.accent_text)
+                    } else {
+                        Stroke::new(1.0_f32, colors.composer_border)
+                    };
+                    ui.painter().rect(
+                        pill,
+                        CornerRadius::same(19),
+                        fill,
+                        stroke,
+                        StrokeKind::Inside,
+                    );
+
+                    if is_inspecting {
+                        let angle = (ui.ctx().input(|i| i.time) * 5.0) as f32;
+                        paint_refresh_icon(
+                            ui.painter(),
+                            Rect::from_center_size(pill.center(), vec2(17.0, 17.0)),
+                            colors.accent_text,
+                            angle,
+                        );
+                        ui.ctx().request_repaint();
+                    } else {
+                        let galley = ui.painter().layout_no_wrap(
+                            "Tempel".to_string(),
+                            FontId::proportional(13.5),
+                            colors.text_primary,
+                        );
+                        let tpos = pos2(
+                            pill.center().x - galley.size().x * 0.5,
+                            pill.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter()
+                            .galley(tpos, galley.clone(), colors.text_primary);
+                        ui.painter().galley(
+                            pos2(tpos.x + 0.35, tpos.y),
+                            galley,
+                            colors.text_primary,
+                        );
+                    }
+                }
+                if !is_inspecting
+                    && paste_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Tempel tautan dari clipboard")
+                        .clicked()
+                {
+                    *toolbar_action = ToolbarAction::PasteClipboard;
+                }
             });
 
-            // Info platform terdeteksi langsung (jika tautan valid)
+            // Baris info platform terdeteksi (muncul saat tautan valid terisi; ketuk untuk buka opsi)
             if let Some(parsed) = live_detected {
                 let status_suffix = match prefetch_state {
                     PrefetchBadgeState::Ready => {
@@ -1808,124 +1887,37 @@ fn show_persistent_composer(
                                 None => "Playlist · Siap".to_string(),
                             }
                         } else {
-                            "Siap instan".to_string()
+                            "Siap instan · Ketuk untuk pilih format".to_string()
                         }
                     }
                     PrefetchBadgeState::Loading => "Menyiapkan...".to_string(),
                     PrefetchBadgeState::Idle => {
                         if parsed.kind_hint == MediaKind::Playlist {
-                            "Playlist".to_string()
+                            "Playlist · Ketuk untuk buka".to_string()
                         } else {
-                            "Video publik".to_string()
+                            "Video publik · Ketuk untuk pilih format".to_string()
                         }
                     }
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {status_suffix}",
-                        parsed.platform.display_name()
-                    ))
-                    .size(12.5)
-                    .strong()
-                    .color(colors.accent_text),
-                );
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    let status_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {status_suffix}",
+                                parsed.platform.display_name()
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(colors.accent_text),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if !is_inspecting && status_resp.clicked() {
+                        *toolbar_action = ToolbarAction::InspectUrl;
+                    }
+                });
             }
-
-            // Baris 2: Bersih & lega (Tempel di kiri, tombol primer Unduh Cyan di kanan)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-
-                // Tombol Tempel 1-ketuk (tinggi 44 dp)
-                let paste_btn = egui::Button::new(
-                    RichText::new("Tempel")
-                        .size(14.0)
-                        .strong()
-                        .color(colors.text_primary),
-                )
-                .fill(colors.circle_bg)
-                .stroke(Stroke::new(1.0_f32, colors.composer_border))
-                .corner_radius(CornerRadius::same(18))
-                .min_size(vec2(86.0, 44.0));
-                if ui
-                    .add(paste_btn)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Tempel tautan dari clipboard")
-                    .clicked()
-                {
-                    *toolbar_action = ToolbarAction::PasteClipboard;
-                }
-
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 44.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        // Tombol primer Unduh (aksen Cyan saat siap)
-                        let enabled = !is_inspecting && !url_text.trim().is_empty();
-                        let label = if is_inspecting {
-                            "Memeriksa..."
-                        } else {
-                            "Unduh"
-                        };
-                        let btn_w = if is_inspecting { 126.0 } else { 104.0 };
-                        let (rect, resp) = ui.allocate_exact_size(
-                            vec2(btn_w, 44.0),
-                            if enabled {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
-                        if ui.is_rect_visible(rect) {
-                            let fill = if !enabled {
-                                colors.circle_bg
-                            } else if resp.is_pointer_button_down_on() {
-                                colors.accent_active
-                            } else {
-                                colors.accent
-                            };
-                            let fg = if enabled {
-                                colors.accent_fg
-                            } else {
-                                colors.placeholder
-                            };
-                            ui.painter().rect_filled(rect, CornerRadius::same(18), fill);
-
-                            let text_galley = ui.painter().layout_no_wrap(
-                                label.to_string(),
-                                FontId::proportional(14.0),
-                                fg,
-                            );
-                            let content_w = 15.0 + 6.0 + text_galley.size().x;
-                            let start_x = rect.center().x - content_w * 0.5;
-                            let icon_rect = Rect::from_center_size(
-                                pos2(start_x + 7.5, rect.center().y),
-                                vec2(15.0, 15.0),
-                            );
-                            if is_inspecting {
-                                let angle = (ui.ctx().input(|i| i.time) * 5.0) as f32;
-                                paint_refresh_icon(ui.painter(), icon_rect, fg, angle);
-                                ui.ctx().request_repaint();
-                            } else {
-                                paint_icon(ui.painter(), icon_rect, IconKind::DownloadTray, fg);
-                            }
-                            ui.painter().text(
-                                pos2(start_x + 21.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(14.0),
-                                fg,
-                            );
-                        }
-                        if enabled
-                            && resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                        {
-                            *toolbar_action = ToolbarAction::InspectUrl;
-                        }
-                    },
-                );
-            });
         });
 }
 
