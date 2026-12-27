@@ -298,6 +298,10 @@ fn show_history_flyout_row(
     const DEL_BTN_W: f32 = 30.0;
 
     let (row_rect, _) = ui.allocate_exact_size(vec2(flyout_w, ROW_H), Sense::hover());
+    let clip = ui.clip_rect();
+    if row_rect.bottom() < clip.top() - 180.0 || row_rect.top() > clip.bottom() + 180.0 {
+        return HistoryAction::None;
+    }
 
     // Area klik utama (thumbnail + judul + URL), tidak tumpang tindih dengan tombol hapus kanan
     let main_rect = Rect::from_min_max(

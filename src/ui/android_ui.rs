@@ -2675,10 +2675,22 @@ fn show_android_download_card(
             let card_w = ui.available_width();
             ui.set_width(card_w);
 
+            let clip = ui.clip_rect();
+            let card_top = ui.cursor().top();
+            // Hanya muat/promosikan thumbnail kartu yang berada di area pandang (+260 px buffer)
+            // agar antrean playlist 45-500 video tidak saling menggusur cache LRU dan berkedip.
+            let card_near_viewport =
+                card_top + 220.0 >= clip.top() - 260.0 && card_top <= clip.bottom() + 260.0;
             let loaded_tex = task
                 .thumbnail_url
                 .as_deref()
-                .and_then(|url| thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx()))
+                .and_then(|url| {
+                    if card_near_viewport {
+                        thumbnails.get_or_request(url, proxy_url, runtime, ui.ctx())
+                    } else {
+                        thumbnails.get_cached(url)
+                    }
+                })
                 .map(|h| (h.id(), h.size()));
             let prefer_portrait = task.request.platform == Platform::TikTok || is_photo_task;
             let (base_thumb_w, base_thumb_h) =

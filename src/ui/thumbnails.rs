@@ -3,7 +3,7 @@
 //! Seluruh unduhan & dekode gambar dijalankan pada thread worker Tokio tanpa memblokir
 //! frame UI `egui`, dengan batas ukuran memori ketat (maksimal 64 tekstur tersimpan).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -95,10 +95,11 @@ enum ThumbnailResult {
     Failed { url: String },
 }
 
-/// Cache tekstur thumbnail ringan yang aman dipanggil setiap frame `egui`.
+/// Cache tekstur thumbnail LRU ringan yang aman dipanggil setiap frame `egui`.
 pub struct ThumbnailCache {
     textures: HashMap<String, TextureHandle>,
-    order: VecDeque<String>,
+    last_used: HashMap<String, u64>,
+    use_clock: u64,
     in_flight: HashSet<String>,
     failed: HashMap<String, (Instant, u8)>,
     tx: mpsc::Sender<ThumbnailResult>,
@@ -116,12 +117,34 @@ impl ThumbnailCache {
         let (tx, rx) = mpsc::channel();
         Self {
             textures: HashMap::new(),
-            order: VecDeque::new(),
+            last_used: HashMap::new(),
+            use_clock: 0,
             in_flight: HashSet::new(),
             failed: HashMap::new(),
             tx,
             rx,
         }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        self.use_clock
+    }
+
+    #[inline]
+    fn touch_existing(&mut self, url: &str) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.last_used.get_mut(url) {
+            *slot = tick;
+        }
+    }
+
+    fn insert_texture(&mut self, url: String, handle: TextureHandle) {
+        let tick = self.next_tick();
+        self.last_used.insert(url.clone(), tick);
+        self.textures.insert(url.clone(), handle);
+        self.evict_if_needed(Some(&url));
     }
 
     /// Memproses hasil unduhan thumbnail yang sudah selesai dari thread latar belakang.
@@ -136,11 +159,7 @@ impl ThumbnailCache {
                         ..TextureOptions::LINEAR
                     };
                     let handle = ctx.load_texture(format!("thumb:{url}"), image, tex_opts);
-                    if !self.textures.contains_key(&url) {
-                        self.order.push_back(url.clone());
-                    }
-                    self.textures.insert(url, handle);
-                    self.evict_if_needed();
+                    self.insert_texture(url, handle);
                 }
                 ThumbnailResult::Failed { url } => {
                     self.in_flight.remove(&url);
@@ -218,6 +237,7 @@ impl ThumbnailCache {
         }
 
         if self.textures.contains_key(trimmed) {
+            self.touch_existing(trimmed);
             return self.textures.get(trimmed);
         }
 
@@ -234,9 +254,7 @@ impl ThumbnailCache {
                 let handle = ctx.load_texture(format!("thumb:{trimmed}"), image, tex_opts);
                 self.in_flight.remove(trimmed);
                 self.failed.remove(trimmed);
-                self.order.push_back(trimmed.to_string());
-                self.textures.insert(trimmed.to_string(), handle);
-                self.evict_if_needed();
+                self.insert_texture(trimmed.to_string(), handle);
                 return self.textures.get(trimmed);
             }
         }
@@ -291,21 +309,28 @@ impl ThumbnailCache {
     pub fn retain_urls(&mut self, keep: &HashSet<String>) -> bool {
         let before = self.textures.len();
         self.textures.retain(|url, _| keep.contains(url));
-        self.order.retain(|url| keep.contains(url));
+        self.last_used.retain(|url, _| keep.contains(url));
         self.failed.retain(|url, _| keep.contains(url));
         let evicted = self.textures.len() < before;
         if evicted {
             self.textures.shrink_to_fit();
-            self.order.shrink_to_fit();
+            self.last_used.shrink_to_fit();
             self.failed.shrink_to_fit();
         }
         evicted
     }
 
-    fn evict_if_needed(&mut self) {
+    fn evict_if_needed(&mut self, protected: Option<&str>) {
         while self.textures.len() > MAX_CACHED_TEXTURES {
-            if let Some(oldest) = self.order.pop_front() {
+            let victim = self
+                .textures
+                .keys()
+                .filter(|k| protected.is_none_or(|p| k.as_str() != p))
+                .min_by_key(|k| self.last_used.get(k.as_str()).copied().unwrap_or(0))
+                .cloned();
+            if let Some(oldest) = victim {
                 self.textures.remove(&oldest);
+                self.last_used.remove(&oldest);
             } else {
                 break;
             }
@@ -326,6 +351,34 @@ fn fetch_and_decode_thumbnail(url: &str, proxy_url: Option<&str>) -> Result<Colo
 mod tests {
     use super::*;
     use crate::ui::image_decode::compute_thumbnail_dimensions;
+
+    #[test]
+    fn lru_eviction_preserves_recently_visible_thumbnails_under_playlist_pressure() {
+        let ctx = Context::default();
+        let mut cache = ThumbnailCache::new();
+        let img = ColorImage::filled([4, 4], egui::Color32::from_rgb(20, 40, 60));
+
+        // Masukkan 60 item playlist sambil terus menyentuh 6 item yang sedang tampak di layar (0..6)
+        for i in 0..60 {
+            let url = format!("https://i.ytimg.com/vi/ep{i:02}/hqdefault.jpg");
+            let handle =
+                ctx.load_texture(format!("thumb:{url}"), img.clone(), TextureOptions::LINEAR);
+            cache.insert_texture(url, handle);
+            for vis in 0..6.min(i + 1) {
+                let vis_url = format!("https://i.ytimg.com/vi/ep{vis:02}/hqdefault.jpg");
+                cache.touch_existing(&vis_url);
+            }
+        }
+
+        assert_eq!(cache.textures.len(), MAX_CACHED_TEXTURES);
+        for vis in 0..6 {
+            let vis_url = format!("https://i.ytimg.com/vi/ep{vis:02}/hqdefault.jpg");
+            assert!(
+                cache.get_cached(&vis_url).is_some(),
+                "thumbnail tampak di layar ({vis_url}) tidak boleh tergusur dan berkedip"
+            );
+        }
+    }
 
     #[test]
     fn portrait_thumbnail_preserves_hd_width_instead_of_crushing_to_76px() {
