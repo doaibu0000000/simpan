@@ -518,7 +518,6 @@ pub struct AndroidStageProps<'a> {
     pub url_error: Option<&'a str>,
     pub is_inspecting: bool,
     pub finished_count: usize,
-    pub history_open: bool,
     pub modal_blocking_orbit: bool,
     pub live_detected: Option<&'a ParsedPlatformUrl>,
     pub prefetch_state: PrefetchBadgeState,
@@ -1031,8 +1030,8 @@ pub fn show_android_stage(
         });
 
     // 4. Bilah geser tepi kanan bergaya `See` (pegangan tipis saat tertutup, meluncur keluar
-    //    menampilkan kapsul vertikal Riwayat, Unduh massal, dan Pengaturan, serta tombol
-    //    Bersihkan terpisah di atasnya saat ada unduhan selesai).
+    //    menampilkan kapsul vertikal Unduh massal dan Pengaturan, serta tombol Bersihkan
+    //    terpisah di atasnya saat ada unduhan selesai).
     if !props.modal_blocking_orbit {
         show_android_right_edge_dock(
             ctx,
@@ -1042,7 +1041,6 @@ pub fn show_android_stage(
             composer_top_y,
             &colors,
             visual,
-            props.history_open,
             props.finished_count,
             &mut toolbar_action,
         );
@@ -1058,9 +1056,9 @@ pub fn show_android_stage(
 /// Bilah geser tepi kanan bergaya `See`:
 /// - Tertutup: pegangan pil vertikal tipis transparan di tepi kanan di atas chip platform.
 /// - Digeser ke kiri (atau diketuk): kapsul mengambang gelap meluncur halus 60 FPS berisi
-///   `Riwayat`, `Unduh massal`, pemisah tipis, dan `Pengaturan` di bawah (tanpa duplikasi
-///   `Folder` yang sudah ada di Pengaturan), ditambah tombol bulat `Bersihkan` terpisah di
-///   atas kapsul bila ada unduhan selesai.
+///   `Unduh massal`, pemisah tipis, dan `Pengaturan` di bawah (ringkas tanpa tombol Riwayat
+///   maupun duplikasi `Folder`), ditambah tombol bulat `Bersihkan` terpisah di atas kapsul bila
+///   ada unduhan selesai.
 #[allow(clippy::too_many_arguments)]
 fn show_android_right_edge_dock(
     ctx: &Context,
@@ -1070,7 +1068,6 @@ fn show_android_right_edge_dock(
     composer_top_y: f32,
     colors: &AndroidColors,
     visual: &mut AndroidVisualState,
-    history_open: bool,
     finished_count: usize,
     toolbar_action: &mut ToolbarAction,
 ) {
@@ -1212,7 +1209,7 @@ fn show_android_right_edge_dock(
     if progress > 0.01 {
         let dock_w = 54.0_f32;
         let has_clear = finished_count > 0;
-        let capsule_h = 174.0_f32;
+        let capsule_h = 124.0_f32;
         let top_btn_extra = if has_clear { 60.0 } else { 0.0 };
         let total_h = capsule_h + top_btn_extra;
 
@@ -1296,7 +1293,7 @@ fn show_android_right_edge_dock(
                     }
                 }
 
-                // Kapsul utama vertikal gelap bergaya `See`
+                // Kapsul utama vertikal gelap bergaya `See` (Unduh massal + pemisah + Pengaturan)
                 Frame::NONE
                     .fill(Color32::from_rgb(0x16, 0x1A, 0x22))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2F, 0x36, 0x45)))
@@ -1305,23 +1302,6 @@ fn show_android_right_edge_dock(
                     .show(ui, |ui| {
                         ui.set_width(dock_w - 10.0);
                         ui.spacing_mut().item_spacing.y = 6.0;
-
-                        let r = android_dock_circle_btn(
-                            ui,
-                            colors,
-                            IconKind::History,
-                            "Riwayat unduhan",
-                            history_open,
-                        );
-                        dock_drag_started |= r.drag_started();
-                        if r.dragged() {
-                            dock_drag_dx += r.drag_delta().x;
-                        }
-                        dock_drag_stopped |= r.drag_stopped();
-                        if r.clicked() {
-                            visual.edge_dock_open = false;
-                            *toolbar_action = ToolbarAction::ToggleHistory;
-                        }
 
                         let r = android_dock_circle_btn(
                             ui,

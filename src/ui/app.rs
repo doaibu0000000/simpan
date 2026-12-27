@@ -2203,7 +2203,6 @@ impl SimpanApp {
                     url_error: self.url_error.as_deref(),
                     is_inspecting: self.is_inspecting,
                     finished_count,
-                    history_open: self.history_modal.open,
                     modal_blocking_orbit,
                     live_detected: pre_live_detected.as_ref(),
                     prefetch_state,
@@ -2848,7 +2847,7 @@ impl SimpanApp {
         match show_photo_viewer_modal(
             ctx,
             &mut self.photo_viewer,
-            &self.thumbnails,
+            &mut self.thumbnails,
             self.settings.proxy_url.as_deref(),
             self.runtime.handle(),
         ) {

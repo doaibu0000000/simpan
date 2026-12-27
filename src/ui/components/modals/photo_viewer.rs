@@ -57,7 +57,13 @@ const MAX_PREWARM_TEXTURES: usize = 3;
 /// Durasi transisi 60 FPS bergaya Galeri modern.
 const OPEN_ANIM_SECS: f64 = 0.21;
 const CLOSE_ANIM_SECS: f64 = 0.18;
-const SLIDE_ANIM_SECS: f64 = 0.24;
+/// Durasi luncuran cekatan tombol `<` / `>` (155 ms untuk ketuk normal, 105 ms untuk tap cepat).
+const SLIDE_ANIM_SECS: f64 = 0.155;
+const RAPID_SLIDE_ANIM_SECS: f64 = 0.105;
+const RAPID_TAP_WINDOW_SECS: f64 = 0.24;
+/// Jendela prefetch thumbnail ringan di depan slide aktif agar tap cepat beruntun di album
+/// panjang (25 slide) tidak pernah menemui layar hitam.
+const THUMB_AHEAD_PREFETCH: usize = 8;
 /// Konstanta pegas redaman kritis (`damping = 2 * sqrt(stiffness)`) untuk pelepasan geser jari.
 const SWIPE_SPRING_K: f32 = 420.0;
 const SWIPE_SPRING_DAMP: f32 = 41.0;
@@ -173,6 +179,9 @@ pub struct PhotoViewerState {
     slide_anim: Option<TimedSlide>,
     last_frame_time: Option<f64>,
     was_animating: bool,
+    last_nav_tap_time: Option<f64>,
+    nav_flash_left_until: Option<f64>,
+    nav_flash_right_until: Option<f64>,
 
     // State gestur tarik ke bawah (*swipe down*) untuk menutup foto
     dismiss_drag: Vec2,
@@ -236,6 +245,9 @@ impl PhotoViewerState {
             slide_anim: None,
             last_frame_time: None,
             was_animating: false,
+            last_nav_tap_time: None,
+            nav_flash_left_until: None,
+            nav_flash_right_until: None,
             dismiss_drag: Vec2::ZERO,
             dismiss_vel_y: 0.0,
             dismiss_returning: false,
@@ -433,6 +445,9 @@ impl PhotoViewerState {
         self.slide_anim = None;
         self.last_frame_time = None;
         self.was_animating = false;
+        self.last_nav_tap_time = None;
+        self.nav_flash_left_until = None;
+        self.nav_flash_right_until = None;
         self.dismiss_drag = Vec2::ZERO;
         self.dismiss_vel_y = 0.0;
         self.dismiss_returning = false;
@@ -503,6 +518,9 @@ impl PhotoViewerState {
         self.slide_anim = None;
         self.last_frame_time = None;
         self.was_animating = false;
+        self.last_nav_tap_time = None;
+        self.nav_flash_left_until = None;
+        self.nav_flash_right_until = None;
         self.dismiss_drag = Vec2::ZERO;
         self.dismiss_vel_y = 0.0;
         self.dismiss_returning = false;
@@ -583,19 +601,36 @@ impl PhotoViewerState {
         true
     }
 
-    /// Berpindah ke foto sebelumnya lewat tombol `<` / keyboard dengan kurva *ease-out* 280 ms.
+    /// Berpindah ke foto sebelumnya lewat tombol `<` / keyboard (responsif 0 ms, anti-tumpuk).
     pub fn go_prev(&mut self, viewport_w: f32) -> bool {
+        self.go_prev_at(viewport_w, None)
+    }
+
+    /// Berpindah ke foto sebelumnya pada cap waktu `now` agar tap cepat beruntun langsung tampil
+    /// realtime di frame pertama tanpa menumpuk jarak geser melewati lebar layar.
+    pub fn go_prev_at(&mut self, viewport_w: f32, now: Option<f64>) -> bool {
         if self.current_index == 0 {
             return false;
         }
         let stride = viewport_w.max(240.0) + SLIDE_GUTTER;
-        let cur_x = self.visual_horizontal_offset();
-        let from_x = cur_x - stride;
+        let rapid = self.slide_anim.is_some()
+            || now
+                .zip(self.last_nav_tap_time)
+                .is_some_and(|(t, prev)| (t - prev) <= RAPID_TAP_WINDOW_SECS);
+        if let Some(t) = now {
+            self.last_nav_tap_time = Some(t);
+        }
+        let (from_x, duration) = if rapid {
+            (-stride * 0.42, RAPID_SLIDE_ANIM_SECS)
+        } else {
+            (-stride * 0.88, SLIDE_ANIM_SECS)
+        };
+        let start_time = now.map(|t| t - 0.012);
         self.current_index -= 1;
         self.slide_anim = Some(TimedSlide {
-            start_time: None,
+            start_time,
             from_x,
-            duration: SLIDE_ANIM_SECS,
+            duration,
             current_x: from_x,
         });
         self.anim_offset_x = 0.0;
@@ -608,19 +643,36 @@ impl PhotoViewerState {
         true
     }
 
-    /// Berpindah ke foto berikutnya lewat tombol `>` / keyboard dengan kurva *ease-out* 280 ms.
+    /// Berpindah ke foto berikutnya lewat tombol `>` / keyboard (responsif 0 ms, anti-tumpuk).
     pub fn go_next(&mut self, viewport_w: f32) -> bool {
+        self.go_next_at(viewport_w, None)
+    }
+
+    /// Berpindah ke foto berikutnya pada cap waktu `now` agar tap cepat beruntun langsung tampil
+    /// realtime di frame pertama tanpa menumpuk jarak geser melewati lebar layar.
+    pub fn go_next_at(&mut self, viewport_w: f32, now: Option<f64>) -> bool {
         if self.current_index + 1 >= self.items.len() {
             return false;
         }
         let stride = viewport_w.max(240.0) + SLIDE_GUTTER;
-        let cur_x = self.visual_horizontal_offset();
-        let from_x = cur_x + stride;
+        let rapid = self.slide_anim.is_some()
+            || now
+                .zip(self.last_nav_tap_time)
+                .is_some_and(|(t, prev)| (t - prev) <= RAPID_TAP_WINDOW_SECS);
+        if let Some(t) = now {
+            self.last_nav_tap_time = Some(t);
+        }
+        let (from_x, duration) = if rapid {
+            (stride * 0.42, RAPID_SLIDE_ANIM_SECS)
+        } else {
+            (stride * 0.88, SLIDE_ANIM_SECS)
+        };
+        let start_time = now.map(|t| t - 0.012);
         self.current_index += 1;
         self.slide_anim = Some(TimedSlide {
-            start_time: None,
+            start_time,
             from_x,
-            duration: SLIDE_ANIM_SECS,
+            duration,
             current_x: from_x,
         });
         self.anim_offset_x = 0.0;
@@ -1007,7 +1059,7 @@ fn load_hd_photo_item(
 pub fn show_photo_viewer_modal(
     ctx: &Context,
     state: &mut PhotoViewerState,
-    thumbnails: &ThumbnailCache,
+    thumbnails: &mut ThumbnailCache,
     proxy_url: Option<&str>,
     runtime: &tokio::runtime::Handle,
 ) -> PhotoViewerAction {
@@ -1016,34 +1068,11 @@ pub fn show_photo_viewer_modal(
     }
 
     state.poll_loads(ctx);
-    if !state.is_closing() {
-        state.ensure_neighbor_loads(proxy_url, runtime, ctx);
-    }
 
     let screen = ctx.content_rect();
     let viewport_w = screen.width().max(240.0);
     let stride = viewport_w + SLIDE_GUTTER;
-
-    // Navigasi keyboard (Escape / Panah Kiri / Panah Kanan)
-    if !state.is_closing() {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            let sync = state
-                .selectable
-                .then(|| PhotoViewerAction::SelectionChanged {
-                    selected_indexes: state.selected_indexes.clone(),
-                    current_index: state.current_index,
-                });
-            state.begin_close();
-            ctx.request_repaint();
-            return sync.unwrap_or(PhotoViewerAction::None);
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && state.go_prev(viewport_w) {
-            ctx.request_repaint();
-        }
-        if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && state.go_next(viewport_w) {
-            ctx.request_repaint();
-        }
-    }
+    let total = state.items.len();
 
     // Pengaman `dt`: hanya kunci ke 1/60 dtk pada frame pertama bangun dari diam agar tidak
     // melompat di awal animasi, namun tetap ikuti waktu nyata saat animasi berjalan (bebas slow-mo).
@@ -1058,6 +1087,111 @@ pub fn show_photo_viewer_modal(
         (raw_dt as f32).clamp(0.001, 0.05)
     };
     state.last_frame_time = Some(now);
+
+    // Hitung zona sentuh tombol `<` / `>` dan proses sentuhan SEBELUM render foto pada frame
+    // yang sama agar ketukan cepat beruntun langsung pindah realtime 0 ms tanpa menunggu jari
+    // diangkat ataupun tercuri oleh gestur geser layar penuh!
+    let nav_y = screen.center().y;
+    let left_nav_hit = Rect::from_center_size(pos2(screen.left() + 34.0, nav_y), vec2(58.0, 68.0));
+    let right_nav_hit =
+        Rect::from_center_size(pos2(screen.right() - 34.0, nav_y), vec2(58.0, 68.0));
+
+    if matches!(state.transition, TransitionPhase::Open)
+        && total > 1
+        && state.zoom <= 1.06
+        && !state.is_pinching
+        && state.dismiss_drag.y <= 1.0
+    {
+        let (just_pressed, press_pos) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos()),
+            )
+        });
+        if just_pressed {
+            if let Some(pos) = press_pos {
+                if left_nav_hit.contains(pos)
+                    && state.current_index > 0
+                    && state.go_prev_at(viewport_w, Some(now))
+                {
+                    state.nav_flash_left_until = Some(now + 0.11);
+                    state.block_swipe_until_release = true;
+                    state.last_tap_time = None;
+                    state.last_tap_pos = None;
+                    ctx.request_repaint();
+                } else if right_nav_hit.contains(pos)
+                    && state.current_index + 1 < total
+                    && state.go_next_at(viewport_w, Some(now))
+                {
+                    state.nav_flash_right_until = Some(now + 0.11);
+                    state.block_swipe_until_release = true;
+                    state.last_tap_time = None;
+                    state.last_tap_pos = None;
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    // Navigasi keyboard (Escape / Panah Kiri / Panah Kanan)
+    if !state.is_closing() {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            let sync = state
+                .selectable
+                .then(|| PhotoViewerAction::SelectionChanged {
+                    selected_indexes: state.selected_indexes.clone(),
+                    current_index: state.current_index,
+                });
+            state.begin_close();
+            ctx.request_repaint();
+            return sync.unwrap_or(PhotoViewerAction::None);
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) && state.go_prev_at(viewport_w, Some(now)) {
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowRight)) && state.go_next_at(viewport_w, Some(now))
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    // Setelah `current_index` terbaru siap, segera preload jendela HD (`-2..=+4`) serta
+    // thumbnail ringan hingga `+8` slide di depan agar tap cepat di album 25 slide tetap instan!
+    if !state.is_closing() {
+        state.ensure_neighbor_loads(proxy_url, runtime, ctx);
+        let cur = state.current_index;
+        let mut ahead_urls: Vec<String> = Vec::with_capacity(THUMB_AHEAD_PREFETCH + 2);
+        for offset in 1..=THUMB_AHEAD_PREFETCH {
+            if let Some(url) = state
+                .items
+                .get(cur + offset)
+                .and_then(|it| it.remote_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ahead_urls.push(url.to_string());
+            }
+        }
+        for offset in 1..=2usize {
+            if let Some(idx) = cur.checked_sub(offset) {
+                if let Some(url) = state
+                    .items
+                    .get(idx)
+                    .and_then(|it| it.remote_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ahead_urls.push(url.to_string());
+                }
+            }
+        }
+        if !ahead_urls.is_empty() {
+            let refs: Vec<&str> = ahead_urls.iter().map(String::as_str).collect();
+            thumbnails.prefetch_urls(&refs, 3, proxy_url, runtime, ctx);
+        }
+    }
 
     // 1. Evaluasi fase transisi Hero buka / tutup (berbasis waktu murni 60 FPS)
     let mut opening_progress: Option<f32> = None;
@@ -1170,7 +1304,6 @@ pub fn show_photo_viewer_modal(
     let safe_bottom = 16.0_f32;
 
     let mut action = PhotoViewerAction::None;
-    let total = state.items.len();
 
     Area::new(Id::new("simpan_fullscreen_photo_viewer"))
         .order(Order::Tooltip)
@@ -1480,30 +1613,18 @@ pub fn show_photo_viewer_modal(
                         }
                     }
 
-                    // Prioritas 3: Ketuk 2x pada kanvas foto untuk zoom cepat (1x <-> 2,6x)
+                    // Prioritas 3: Ketuk 2x pada kanvas foto untuk zoom cepat (1x <-> 2,6x).
+                    // Selalu kecualikan zona tepi kiri/kanan pada skala 1x agar tap cepat `>` / `<`
+                    // yang mencapai slide terakhir/pertama tidak memicu zoom tak sengaja.
                     if stage_resp.clicked() {
                         if let Some(tap_pos) = stage_resp.interact_pointer_pos() {
-                            let nav_y = stage_rect.center().y;
-                            let on_left_nav = total > 1
+                            let on_nav_edge = total > 1
                                 && state.zoom <= 1.06
-                                && state.current_index > 0
-                                && Rect::from_center_size(
-                                    pos2(stage_rect.left() + 34.0, nav_y),
-                                    vec2(56.0, 56.0),
-                                )
-                                .contains(tap_pos);
-                            let on_right_nav = total > 1
-                                && state.zoom <= 1.06
-                                && state.current_index + 1 < total
-                                && Rect::from_center_size(
-                                    pos2(stage_rect.right() - 34.0, nav_y),
-                                    vec2(56.0, 56.0),
-                                )
-                                .contains(tap_pos);
+                                && (left_nav_hit.contains(tap_pos)
+                                    || right_nav_hit.contains(tap_pos));
                             let in_canvas = !top_rect.contains(tap_pos)
                                 && !(state.zoom <= 1.06 && bottom_rect.contains(tap_pos))
-                                && !on_left_nav
-                                && !on_right_nav;
+                                && !on_nav_edge;
 
                             if in_canvas {
                                 let is_double = state
@@ -1941,52 +2062,35 @@ pub fn show_photo_viewer_modal(
                 }
             }
 
-            // 3. Tombol panah kiri & kanan sebagai petunjuk navigasi antar gambar (48x48 dp)
+            // 3. Tombol panah kiri & kanan sebagai petunjuk navigasi antar gambar (58x68 dp responsif)
             let side_alpha = chrome_alpha * arrow_drag_fade;
             if total > 1 && !hide_side_and_bottom && side_alpha > 0.02 {
-                let nav_y = stage_rect.center().y;
                 if state.current_index > 0 {
-                    let left_hit = Rect::from_center_size(
-                        pos2(stage_rect.left() + 34.0, nav_y),
-                        vec2(48.0, 48.0),
-                    );
-                    let left_resp = ui.interact(
-                        left_hit,
-                        Id::new("simpan_photo_viewer_prev"),
-                        Sense::click(),
-                    );
-                    paint_nav_arrow_circle(
-                        &painter,
-                        left_hit.center(),
-                        true,
-                        left_resp.is_pointer_button_down_on(),
-                        side_alpha,
-                    );
-                    if left_resp.clicked() && in_interactive_mode && state.go_prev(viewport_w) {
+                    let left_pressed = state.nav_flash_left_until.is_some_and(|t| now < t);
+                    if left_pressed {
                         ctx.request_repaint();
                     }
+                    paint_nav_arrow_circle(
+                        &painter,
+                        left_nav_hit.center(),
+                        true,
+                        left_pressed,
+                        side_alpha,
+                    );
                 }
 
                 if state.current_index + 1 < total {
-                    let right_hit = Rect::from_center_size(
-                        pos2(stage_rect.right() - 34.0, nav_y),
-                        vec2(48.0, 48.0),
-                    );
-                    let right_resp = ui.interact(
-                        right_hit,
-                        Id::new("simpan_photo_viewer_next"),
-                        Sense::click(),
-                    );
-                    paint_nav_arrow_circle(
-                        &painter,
-                        right_hit.center(),
-                        false,
-                        right_resp.is_pointer_button_down_on(),
-                        side_alpha,
-                    );
-                    if right_resp.clicked() && in_interactive_mode && state.go_next(viewport_w) {
+                    let right_pressed = state.nav_flash_right_until.is_some_and(|t| now < t);
+                    if right_pressed {
                         ctx.request_repaint();
                     }
+                    paint_nav_arrow_circle(
+                        &painter,
+                        right_nav_hit.center(),
+                        false,
+                        right_pressed,
+                        side_alpha,
+                    );
                 }
             }
 
@@ -2175,10 +2279,14 @@ mod tests {
 
         assert!(viewer.go_next(360.0));
         assert_eq!(viewer.current_index, 1);
-        assert!(viewer.visual_horizontal_offset() > 300.0);
+        assert!(viewer.visual_horizontal_offset() > 100.0);
+        assert!(viewer.visual_horizontal_offset() < 378.0);
 
-        assert!(viewer.go_next(360.0));
+        // Tap cepat beruntun tidak boleh menumpuk offset melebihi 1x lebar layar (bebas layar hitam)
+        assert!(viewer.go_next_at(360.0, Some(1.0)));
         assert_eq!(viewer.current_index, 2);
+        assert!(viewer.visual_horizontal_offset() > 0.0);
+        assert!(viewer.visual_horizontal_offset() < 200.0);
         assert!(!viewer.go_next(360.0));
 
         assert!(viewer.go_prev(360.0));
