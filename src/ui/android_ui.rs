@@ -685,27 +685,44 @@ fn update_smooth_scroll_physics(
     layer_id: LayerId,
     state: &mut SmoothScrollState,
     is_vertical: bool,
+    full_width_desktop_hit: bool,
 ) {
-    // Di desktop, gulir sepenuhnya memakai roda mouse bawaan `ScrollArea` agar tidak
-    // mengganggu seleksi teks atau klik tombol; drag-to-scroll hanya aktif di sentuhan Android.
-    if !cfg!(target_os = "android") {
-        state.tracking_press = false;
-        state.dragging = false;
-        state.vel = 0.0;
-        return;
-    }
-
-    let (now, dt, pressed, down, press_origin, cur_pos) = ctx.input(|i| {
+    let is_desktop = !cfg!(target_os = "android");
+    let (now, dt, pressed, down, press_origin, cur_pos, wheel_active) = ctx.input(|i| {
         let p = &i.pointer;
-        (
-            i.time,
-            i.stable_dt.clamp(0.001, 0.05),
-            p.any_pressed(),
-            p.primary_down(),
-            p.press_origin().or_else(|| p.latest_pos()),
-            p.latest_pos().or_else(|| p.interact_pos()),
-        )
+        let wheel = if is_vertical {
+            i.raw_scroll_delta.y.abs() > 0.1 || i.smooth_scroll_delta.y.abs() > 0.1
+        } else {
+            i.raw_scroll_delta.x.abs() > 0.1 || i.smooth_scroll_delta.x.abs() > 0.1
+        };
+        if is_desktop {
+            // Di desktop, klik kanan tahan + geser menggerakkan daftar dengan inersia halus
+            // tanpa mengganggu klik kiri, seleksi teks, maupun roda scroll mouse.
+            (
+                i.time,
+                i.stable_dt.clamp(0.001, 0.05),
+                p.secondary_pressed(),
+                p.secondary_down(),
+                p.interact_pos().or_else(|| p.latest_pos()),
+                p.latest_pos().or_else(|| p.interact_pos()),
+                wheel,
+            )
+        } else {
+            (
+                i.time,
+                i.stable_dt.clamp(0.001, 0.05),
+                p.any_pressed(),
+                p.primary_down(),
+                p.press_origin().or_else(|| p.latest_pos()),
+                p.latest_pos().or_else(|| p.interact_pos()),
+                wheel,
+            )
+        }
     });
+
+    if wheel_active && !state.dragging {
+        state.vel = 0.0;
+    }
 
     // Jika kontainer sempat tidak aktif > 0,35 detik, bersihkan status drag & inersia lama
     if state.last_frame_time > 0.0 && (now - state.last_frame_time) > 0.35 {
@@ -715,11 +732,21 @@ fn update_smooth_scroll_physics(
     }
     state.last_frame_time = now;
 
-    if pressed {
+    let hit_rect = if is_desktop && full_width_desktop_hit && state.viewport_rect.is_positive() {
+        let screen = ctx.content_rect();
+        Rect::from_min_max(
+            pos2(screen.left(), state.viewport_rect.top()),
+            pos2(screen.right(), state.viewport_rect.bottom()),
+        )
+    } else {
+        state.viewport_rect
+    };
+
+    if pressed && state.max_offset > 0.5 {
         if let Some(origin) = press_origin {
             let on_top_layer = ctx.layer_id_at(origin).is_none_or(|top| top == layer_id);
-            if on_top_layer && state.viewport_rect.contains(origin) {
-                // Tangkap luncuran inersia seketika saat jari menyentuh layar
+            if on_top_layer && hit_rect.contains(origin) {
+                // Tangkap luncuran inersia seketika saat tombol kanan / jari menekan area gulir
                 state.vel = 0.0;
                 state.tracking_press = true;
                 state.dragging = false;
@@ -729,6 +756,10 @@ fn update_smooth_scroll_physics(
             }
         }
     }
+
+    let drag_threshold = if is_desktop { 3.5 } else { 6.5 };
+    let grab_gain = if is_desktop { 1.5 } else { 1.0 };
+    let max_vel = if is_desktop { 6500.0 } else { 3800.0 };
 
     if state.tracking_press && down {
         if let Some(pos) = cur_pos {
@@ -741,7 +772,9 @@ fn update_smooth_scroll_physics(
             };
 
             if !state.dragging {
-                if primary_total.abs() >= 6.5 && primary_total.abs() >= cross_total.abs() * 0.95 {
+                if primary_total.abs() >= drag_threshold
+                    && primary_total.abs() >= cross_total.abs() * 0.95
+                {
                     state.dragging = true;
                 } else if cross_total.abs() >= 8.0 && cross_total.abs() > primary_total.abs() * 1.25
                 {
@@ -751,13 +784,17 @@ fn update_smooth_scroll_physics(
             }
 
             if state.dragging {
-                state.offset = (state.offset - step).clamp(0.0, state.max_offset);
-                if step.abs() > 0.05 {
-                    let inst_vel = (-step / dt).clamp(-3800.0, 3800.0);
+                let eff_step = step * grab_gain;
+                state.offset = (state.offset - eff_step).clamp(0.0, state.max_offset);
+                if eff_step.abs() > 0.05 {
+                    let inst_vel = (-eff_step / dt).clamp(-max_vel, max_vel);
                     state.vel = state.vel * 0.45 + inst_vel * 0.55;
                     state.last_move_time = now;
                 } else if now - state.last_move_time > 0.055 {
                     state.vel *= 0.35;
+                }
+                if is_desktop {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
                 ctx.request_repaint();
             }
@@ -787,8 +824,9 @@ fn update_smooth_scroll_physics(
     }
 }
 
-/// Kontainer gulir vertikal modern khusus Android: 1:1 mengikuti jari di atas tombol/kartu
-/// dengan momentum kinetik eksponensial 60 FPS tanpa garis scrollbar visual.
+/// Kontainer gulir vertikal modern lintas platform:
+/// - Android: sentuh-geser 1:1 dengan momentum kinetik 60 FPS tanpa garis scrollbar visual.
+/// - Desktop: roda mouse sekaligus klik kanan tahan + geser dengan momentum halus.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn android_smooth_scroll_vertical<R>(
     ui: &mut Ui,
@@ -804,7 +842,8 @@ pub fn android_smooth_scroll_vertical<R>(
         .data_mut(|d| d.get_temp::<SmoothScrollState>(state_id))
         .unwrap_or_default();
 
-    update_smooth_scroll_physics(ui.ctx(), ui.layer_id(), &mut state, true);
+    let full_width_hit = id_salt == "simpan_android_downloads_scroll";
+    update_smooth_scroll_physics(ui.ctx(), ui.layer_id(), &mut state, true, full_width_hit);
 
     let mut area = ScrollArea::vertical()
         .id_salt(id_salt)
@@ -887,7 +926,7 @@ pub fn android_smooth_scroll_horizontal<R>(
         .data_mut(|d| d.get_temp::<SmoothScrollState>(state_id))
         .unwrap_or_default();
 
-    update_smooth_scroll_physics(ui.ctx(), ui.layer_id(), &mut state, false);
+    update_smooth_scroll_physics(ui.ctx(), ui.layer_id(), &mut state, false, false);
 
     let out = ScrollArea::horizontal()
         .id_salt(id_salt)
@@ -3447,5 +3486,145 @@ mod tests {
         let (clamped, v_end) = step_kinetic_scroll(995.0, 800.0, 1000.0, 1.0 / 60.0);
         assert_eq!(clamped, 1000.0);
         assert_eq!(v_end, 0.0);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_right_click_drag_scrolls_smoothly_with_inertia_and_ignores_left_drag() {
+        let ctx = Context::default();
+        let layer = LayerId::background();
+        let mut state = SmoothScrollState {
+            offset: 0.0,
+            vel: 0.0,
+            max_offset: 2000.0,
+            viewport_rect: Rect::from_min_max(pos2(100.0, 50.0), pos2(860.0, 650.0)),
+            ..Default::default()
+        };
+
+        // 1. Klik kiri + geser di desktop tidak boleh membajak gulir
+        let mut t = 1.0_f64;
+        for (ev, next_t) in [
+            (
+                egui::Event::PointerButton {
+                    pos: pos2(400.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                1.016,
+            ),
+            (egui::Event::PointerMoved(pos2(400.0, 260.0)), 1.032),
+            (
+                egui::Event::PointerButton {
+                    pos: pos2(400.0, 260.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                1.048,
+            ),
+        ] {
+            let mut input = egui::RawInput {
+                time: Some(t),
+                predicted_dt: 1.0 / 60.0,
+                screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0))),
+                ..Default::default()
+            };
+            input.events.push(ev);
+            let _ = ctx.run(input, |c| {
+                update_smooth_scroll_physics(c, layer, &mut state, true, true);
+            });
+            t = next_t;
+        }
+        assert_eq!(state.offset, 0.0, "klik kiri tidak boleh menggeser scroll");
+
+        // 2. Klik kanan tahan di area tepi wallpaper (x=20) + geser ke atas -> daftar bergulir turun
+        let mut press_in = egui::RawInput {
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        press_in
+            .events
+            .push(egui::Event::PointerMoved(pos2(20.0, 420.0)));
+        press_in.events.push(egui::Event::PointerButton {
+            pos: pos2(20.0, 420.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(press_in, |c| {
+            update_smooth_scroll_physics(c, layer, &mut state, true, true);
+        });
+        t += 1.0 / 60.0;
+
+        let mut drag_in = egui::RawInput {
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        drag_in
+            .events
+            .push(egui::Event::PointerMoved(pos2(20.0, 300.0)));
+        let drag_out = ctx.run(drag_in, |c| {
+            update_smooth_scroll_physics(c, layer, &mut state, true, true);
+        });
+        assert!(
+            state.dragging,
+            "seret klik kanan harus mengaktifkan mode drag"
+        );
+        assert!(
+            (state.offset - 180.0).abs() < 1.0,
+            "geser 120 px dengan gain 1.5x harus menggulir ~180 px, aktual={}",
+            state.offset
+        );
+        assert_eq!(
+            drag_out.platform_output.cursor_icon,
+            egui::CursorIcon::Grabbing
+        );
+        t += 1.0 / 60.0;
+
+        // 3. Lepas klik kanan -> inersia kinetik meluncur maju mulus
+        let offset_on_release = state.offset;
+        let mut release_in = egui::RawInput {
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        release_in.events.push(egui::Event::PointerButton {
+            pos: pos2(20.0, 300.0),
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(release_in, |c| {
+            update_smooth_scroll_physics(c, layer, &mut state, true, true);
+        });
+        assert!(!state.dragging);
+        assert!(
+            state.offset > offset_on_release && state.vel > 100.0,
+            "pelepasan setelah seret cepat harus melanjutkan luncuran inersia"
+        );
+        t += 1.0 / 60.0;
+
+        // 4. Roda mouse saat meluncur langsung menghentikan inersia agar tidak saling bertabrakan
+        let mut wheel_in = egui::RawInput {
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        wheel_in.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -40.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(wheel_in, |c| {
+            update_smooth_scroll_physics(c, layer, &mut state, true, true);
+        });
+        assert_eq!(state.vel, 0.0, "roda mouse wajib membatalkan inersia sisa");
     }
 }
