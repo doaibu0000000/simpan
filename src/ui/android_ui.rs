@@ -696,14 +696,16 @@ fn update_smooth_scroll_physics(
             i.raw_scroll_delta.x.abs() > 0.1 || i.smooth_scroll_delta.x.abs() > 0.1
         };
         if is_desktop {
-            // Di desktop, klik kanan tahan + geser menggerakkan daftar dengan inersia halus
-            // tanpa mengganggu klik kiri, seleksi teks, maupun roda scroll mouse.
+            // Di desktop, klik kiri tahan + geser menggerakkan daftar dengan inersia halus
+            // (serupa sentuhan layar) tanpa mengganggu klik singkat, roda mouse, maupun TextEdit.
             (
                 i.time,
                 i.stable_dt.clamp(0.001, 0.05),
-                p.secondary_pressed(),
-                p.secondary_down(),
-                p.interact_pos().or_else(|| p.latest_pos()),
+                p.primary_pressed(),
+                p.primary_down(),
+                p.press_origin()
+                    .or_else(|| p.interact_pos())
+                    .or_else(|| p.latest_pos()),
                 p.latest_pos().or_else(|| p.interact_pos()),
                 wheel,
             )
@@ -722,6 +724,14 @@ fn update_smooth_scroll_physics(
 
     if wheel_active && !state.dragging {
         state.vel = 0.0;
+    }
+
+    // Jika widget aktif (misalnya TextEdit saat memblok teks) memegang drag,
+    // serahkan penuh gestur kiri ke widget tersebut agar seleksi teks tetap normal.
+    if is_desktop && ctx.dragged_id().is_some() {
+        state.tracking_press = false;
+        state.dragging = false;
+        return;
     }
 
     // Jika kontainer sempat tidak aktif > 0,35 detik, bersihkan status drag & inersia lama
@@ -746,7 +756,7 @@ fn update_smooth_scroll_physics(
         if let Some(origin) = press_origin {
             let on_top_layer = ctx.layer_id_at(origin).is_none_or(|top| top == layer_id);
             if on_top_layer && hit_rect.contains(origin) {
-                // Tangkap luncuran inersia seketika saat tombol kanan / jari menekan area gulir
+                // Tangkap luncuran inersia seketika saat klik kiri / jari menekan area gulir
                 state.vel = 0.0;
                 state.tracking_press = true;
                 state.dragging = false;
@@ -757,7 +767,7 @@ fn update_smooth_scroll_physics(
         }
     }
 
-    let drag_threshold = if is_desktop { 3.5 } else { 6.5 };
+    let drag_threshold = if is_desktop { 5.0 } else { 6.5 };
     let grab_gain = if is_desktop { 1.5 } else { 1.0 };
     let max_vel = if is_desktop { 6500.0 } else { 3800.0 };
 
@@ -826,7 +836,7 @@ fn update_smooth_scroll_physics(
 
 /// Kontainer gulir vertikal modern lintas platform:
 /// - Android: sentuh-geser 1:1 dengan momentum kinetik 60 FPS tanpa garis scrollbar visual.
-/// - Desktop: roda mouse sekaligus klik kanan tahan + geser dengan momentum halus.
+/// - Desktop: roda mouse sekaligus klik kiri tahan + geser dengan momentum halus.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn android_smooth_scroll_vertical<R>(
     ui: &mut Ui,
@@ -860,6 +870,9 @@ pub fn android_smooth_scroll_vertical<R>(
     }
 
     let out = area.show(ui, |ui| {
+        // Nonaktifkan seleksi teks pasif pada label di dalam daftar gulir agar geser klik kiri
+        // di atas kartu/teks selalu mulus tanpa sorotan teks biru (TextEdit tetap bisa diseleksi).
+        ui.style_mut().interaction.selectable_labels = false;
         if let Some(bg) = opaque_bg {
             // Kunci clip rect tepat ke lebar konten dan emit quad 4-vertex/6-indeks tanpa
             // feathering (+4 dp di luar clip) agar `last_opaque_quad_covering_region` selalu
@@ -912,8 +925,8 @@ pub fn android_smooth_scroll_vertical<R>(
     out.inner
 }
 
-/// Kontainer gulir horizontal modern khusus Android (chip platform, kecepatan, bahasa subtitle):
-/// mengunci sumbu horizontal dengan momentum kinetik eksponensial 60 FPS tanpa bentrok scroll vertikal.
+/// Kontainer gulir horizontal modern lintas platform (chip platform, kecepatan, bahasa subtitle):
+/// mengunci sumbu horizontal dengan momentum kinetik 60 FPS tanpa bentrok scroll vertikal.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn android_smooth_scroll_horizontal<R>(
     ui: &mut Ui,
@@ -937,7 +950,10 @@ pub fn android_smooth_scroll_horizontal<R>(
             mouse_wheel: true,
         })
         .horizontal_scroll_offset(state.offset)
-        .show(ui, add_contents);
+        .show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            add_contents(ui)
+        });
 
     let viewport_w = out.inner_rect.width().max(1.0);
     let content_w = out.content_size.x.max(viewport_w);
@@ -3490,7 +3506,7 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn desktop_right_click_drag_scrolls_smoothly_with_inertia_and_ignores_left_drag() {
+    fn desktop_left_click_drag_scrolls_smoothly_with_inertia_and_ignores_right_drag() {
         let ctx = Context::default();
         let layer = LayerId::background();
         let mut state = SmoothScrollState {
@@ -3501,13 +3517,13 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Klik kiri + geser di desktop tidak boleh membajak gulir
+        // 1. Klik kanan + geser di desktop tidak menggeser scroll (hanya klik kiri)
         let mut t = 1.0_f64;
         for (ev, next_t) in [
             (
                 egui::Event::PointerButton {
                     pos: pos2(400.0, 400.0),
-                    button: egui::PointerButton::Primary,
+                    button: egui::PointerButton::Secondary,
                     pressed: true,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -3517,7 +3533,7 @@ mod tests {
             (
                 egui::Event::PointerButton {
                     pos: pos2(400.0, 260.0),
-                    button: egui::PointerButton::Primary,
+                    button: egui::PointerButton::Secondary,
                     pressed: false,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -3536,9 +3552,9 @@ mod tests {
             });
             t = next_t;
         }
-        assert_eq!(state.offset, 0.0, "klik kiri tidak boleh menggeser scroll");
+        assert_eq!(state.offset, 0.0, "klik kanan tidak boleh menggeser scroll");
 
-        // 2. Klik kanan tahan di area tepi wallpaper (x=20) + geser ke atas -> daftar bergulir turun
+        // 2. Klik kiri tahan di area tepi wallpaper (x=20) + geser ke atas -> daftar bergulir turun
         let mut press_in = egui::RawInput {
             time: Some(t),
             predicted_dt: 1.0 / 60.0,
@@ -3550,7 +3566,7 @@ mod tests {
             .push(egui::Event::PointerMoved(pos2(20.0, 420.0)));
         press_in.events.push(egui::Event::PointerButton {
             pos: pos2(20.0, 420.0),
-            button: egui::PointerButton::Secondary,
+            button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
@@ -3573,7 +3589,7 @@ mod tests {
         });
         assert!(
             state.dragging,
-            "seret klik kanan harus mengaktifkan mode drag"
+            "seret klik kiri harus mengaktifkan mode drag"
         );
         assert!(
             (state.offset - 180.0).abs() < 1.0,
@@ -3586,7 +3602,7 @@ mod tests {
         );
         t += 1.0 / 60.0;
 
-        // 3. Lepas klik kanan -> inersia kinetik meluncur maju mulus
+        // 3. Lepas klik kiri -> inersia kinetik meluncur maju mulus
         let offset_on_release = state.offset;
         let mut release_in = egui::RawInput {
             time: Some(t),
@@ -3596,7 +3612,7 @@ mod tests {
         };
         release_in.events.push(egui::Event::PointerButton {
             pos: pos2(20.0, 300.0),
-            button: egui::PointerButton::Secondary,
+            button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
@@ -3626,5 +3642,141 @@ mod tests {
             update_smooth_scroll_physics(c, layer, &mut state, true, true);
         });
         assert_eq!(state.vel, 0.0, "roda mouse wajib membatalkan inersia sisa");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_left_click_drag_preserves_button_clicks_and_text_edit_selection() {
+        let ctx = Context::default();
+        crate::ui::theme::apply_simpan_theme(&ctx, ThemeMode::Dark);
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 400.0));
+        let mut text = "https://youtube.com/watch?v=test123".to_string();
+        let mut t = 1.0_f64;
+
+        let mut step = |events: Vec<egui::Event>| -> (f32, Rect, Rect, bool) {
+            let mut input = egui::RawInput {
+                time: Some(t),
+                predicted_dt: 1.0 / 60.0,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events = events;
+            let mut cur_offset = 0.0_f32;
+            let mut b_rect = Rect::NOTHING;
+            let mut e_rect = Rect::NOTHING;
+            let mut clicked = false;
+            let _ = ctx.run(input, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    android_smooth_scroll_vertical(
+                        ui,
+                        "simpan_android_downloads_scroll",
+                        None,
+                        [false, false],
+                        None,
+                        |ui| {
+                            let b = ui.add_sized(vec2(220.0, 44.0), egui::Button::new("Aksi"));
+                            b_rect = b.rect;
+                            if b.clicked() {
+                                clicked = true;
+                            }
+                            let e =
+                                ui.add_sized(vec2(320.0, 34.0), TextEdit::singleline(&mut text));
+                            e_rect = e.rect;
+                            for i in 0..30 {
+                                ui.add_sized(
+                                    vec2(400.0, 40.0),
+                                    egui::Label::new(format!("Item unduhan {i}")),
+                                );
+                            }
+                        },
+                    );
+                    let sid = ui.make_persistent_id("simpan_android_downloads_scroll_smooth_v");
+                    cur_offset = c
+                        .data(|d| d.get_temp::<SmoothScrollState>(sid))
+                        .map(|s| s.offset)
+                        .unwrap_or(0.0);
+                });
+            });
+            t += 1.0 / 60.0;
+            (cur_offset, b_rect, e_rect, clicked)
+        };
+
+        // Frame awal untuk mengisi layout & max_offset
+        let _ = step(vec![]);
+        let (_, btn_rect, edit_rect, _) = step(vec![]);
+        assert!(btn_rect.is_positive() && edit_rect.is_positive());
+
+        // 1. Klik kiri singkat pada tombol -> memicu klik normal, tanpa scroll
+        let bc = btn_rect.center();
+        let _ = step(vec![
+            egui::Event::PointerMoved(bc),
+            egui::Event::PointerButton {
+                pos: bc,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (off_after_click, _, _, clicked_once) = step(vec![egui::Event::PointerButton {
+            pos: bc,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked_once, "klik singkat tombol harus tetap bekerja");
+        assert_eq!(off_after_click, 0.0);
+
+        // 2. Klik kiri + geser di dalam TextEdit -> diserahkan ke TextEdit, daftar tidak bergulir
+        let ec = edit_rect.center();
+        let _ = step(vec![
+            egui::Event::PointerMoved(ec),
+            egui::Event::PointerButton {
+                pos: ec,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (off_after_text_drag, _, _, _) = step(vec![egui::Event::PointerMoved(pos2(
+            ec.x + 40.0,
+            ec.y - 30.0,
+        ))]);
+        let _ = step(vec![egui::Event::PointerButton {
+            pos: pos2(ec.x + 40.0, ec.y - 30.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(
+            off_after_text_drag, 0.0,
+            "menyeret teks di dalam TextEdit tidak boleh dibajak scroll"
+        );
+
+        // 3. Klik kiri tahan di atas tombol + geser jauh ke atas -> daftar bergulir, tombol TIDAK terklik
+        let _ = step(vec![
+            egui::Event::PointerMoved(bc),
+            egui::Event::PointerButton {
+                pos: bc,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (off_during_drag, _, _, _) =
+            step(vec![egui::Event::PointerMoved(pos2(bc.x, bc.y - 90.0))]);
+        let (_, _, _, clicked_on_drag_release) = step(vec![egui::Event::PointerButton {
+            pos: pos2(bc.x, bc.y - 90.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(
+            off_during_drag > 100.0,
+            "seret klik kiri 90 px harus menggulir daftar secara responsif, aktual={off_during_drag}"
+        );
+        assert!(
+            !clicked_on_drag_release,
+            "melepas seret klik kiri tidak boleh memicu klik tombol tak sengaja"
+        );
     }
 }

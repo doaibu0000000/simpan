@@ -428,6 +428,11 @@ pub fn apply_simpan_theme(ctx: &Context, mode: ThemeMode) -> SimpanPalette {
     {
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.floating = true;
+        ctx.options_mut(|o| {
+            // Di bawah ambang seret gulir desktop (5,0 px) agar geser klik kiri
+            // tidak pernah memicu klik tak sengaja pada kartu atau tombol saat dilepas.
+            o.input_options.max_click_dist = 4.5;
+        });
     }
 
     let egui_theme = match mode {
