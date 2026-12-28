@@ -5,6 +5,31 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) dan pe
 
 ---
 
+## [2.7.0] - 2026-12-28
+
+**Antarmuka Gelap Terpadu Modern (Desktop & Android), Penampil Foto HD + Pemutar Video Native, Foto/Carousel 7 Platform, dan Mesin Unduhan Stabil Ekstrem hingga 100%!**
+
+### Ditambahkan
+- **Antarmuka Gelap Terpadu Modern (`src/ui/android_ui.rs`):** Desktop dan Android kini berbagi tampilan gelap modern terpadu dengan latar pola doodle tepi-ke-tepi, animasi orbit 7 kelopak 60 FPS saat kosong, 7 logo resmi platform berwarna, kapsul utilitas melayang di pojok kanan atas, bilah input pil permanen dengan tombol **Tempel** sejajar kanan, Bottom Sheet/modal modern, notifikasi pil snackbar 1 baris, dan gulir kinetik mulus tanpa garis scrollbar visual.
+- **Gulir Seret Klik Kiri Halus di Desktop (`android_ui.rs`, `theme.rs`):** Tahan klik kiri mouse lalu geser di mana saja pada daftar unduhan (termasuk tepi wallpaper kiri/kanan), daftar modal, maupun chip horizontal untuk menggulir cepat (`1,5x`) dengan inersia halus dan kursor genggam, tanpa mengganggu klik singkat tombol, roda scroll mouse, maupun seleksi teks di kotak `TextEdit`.
+- **Penampil Galeri Foto Layar Penuh HD (`src/ui/components/modals/photo_viewer.rs`):** Buka foto melebar penuh seperti galeri ponsel dengan animasi hero 60 FPS, geser mulus realtime (`-2..+4` pra-muat), tombol kiri/kanan responsif 0 ms, pinch-to-zoom 2 jari hingga `5x`, ketuk 2x, pan halus, dan ceklis pilihan foto yang langsung sinkron ke daftar unduh.
+- **Pemutar Video & Audio Layar Penuh Native Android (`src/core/android_media_player.rs`, `src/ui/components/modals/video_player.rs`):** Putar video hasil unduhan langsung di dalam aplikasi memakai `AMediaCodec` + `AImageReader` NDK bawaan OS tanpa popup pilih aplikasi, lengkap dengan pra-ekstrak Frame 0 HD (mulai detik 00:00 langsung tajam), tombol putar tunggal di tengah, dan scrub seekbar realtime.
+- **Dukungan Foto HD & Album/Carousel Multi-Foto 7 Platform (`social_fast.rs`, `youtube_fast.rs`, `download_options.rs`):** Ekstraktor berlapis murni Rust untuk foto HD dan carousel/slideshow pada TikTok (3 lapis HTML + TikWM HD + Embed), Instagram, X, Facebook (video/post/album), Pinterest (pin foto, idea carousel, konversi HEIC), Threads (`/share/`), serta postingan komunitas & playlist YouTube; mendukung pilih satuan, **Pilih semua**, dan unduh album dalam 1 kartu paralel.
+
+### Dioptimalkan
+- **Kecepatan Stabil Ekstrem Hingga 100% (`fast_download.rs`, `http.rs`):**
+  - **Dynamic Tail Bisection ala IDM** (membelah chunk aktif terbesar hingga `128 KiB` di fase akhir agar tidak melambat ke hitungan KB/dtk di 87%-99,9%).
+  - **Eviksi Soket Lambat & Rotasi Keep-Alive:** Soket yang melambat (`< 180 KB/dtk` selama `>= 2,5 dtk`) langsung diganti soket baru, rotasi berkala tiap 16 chunk, serta **hedging straggler ekor bebas blindspot `>= 85%`** dengan pemicu macet/merayap super responsif pada soket segar.
+  - **Worker Paralel Adaptif Bebas Kongesti** (`10 -> 16` worker + chunk `4 MiB` + lanjut-offset tepat tanpa membuang byte saat putus tengah chunk).
+- **Diet Ekstrem APK & Memori (`android_software.rs`, `software_renderer.rs`, `thumbnails.rs`):** Ukuran APK Android dipangkas hingga `~1,6-1,8 MB` dengan data pengguna dalam hitungan KB, rasterisasi parsial 4-inti CPU untuk layar penuh, dan cache thumbnail LRU berbasis viewport agar daftar playlist panjang (45-500 video) bebas kedip.
+
+### Diperbaiki
+- **Progres Monotonik Bebas Mundur-Maju (`runner.rs`, `download.rs`, `queue.rs`):** Melewati varian HLS YouTube secara bawaan, menambahkan penjaga progres monotonik lintas tahap, dan menampilkan ukuran file riil dari disk pada kartu selesai.
+- **HTTP 403 Beruntun Playlist YouTube (`youtube_fast.rs`, `runner.rs`):** Rotasi `visitorData` berkala tiap 4 video / 8 menit, auto-retry dengan `visitorData` segar dan fallback alternatif saat terjadi `403`, serta penghapusan `--http-chunk-size` yang memicu penolakan YouTube.
+- **Stabilitas IME/Keyboard Android & CI Linux (`android_software.rs`, `software_renderer.rs`):** Sinkronisasi fokus keyboard saat tombol Back ditekan agar tidak patah-patah, dan perbaikan peringatan `dead_code` pada build CI Linux/macOS.
+
+---
+
 ## [2.6.0] - 2026-12-26
 
 **Hadir di Android (`.apk` Ultra-Ringan ~2 MB, 100% Full Rust + `egui`, Nol Java/Kotlin/WebView/FFmpeg)!**

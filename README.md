@@ -6,7 +6,7 @@
 
 **Pengunduh video dan audio publik (non-DRM) lintas 7 platform media sosial yang super cepat, sangat ringan, dan 100% lokal.**
 
-Dibangun secara penuh menggunakan **Full Rust** + antarmuka grafis native **`egui` (`eframe` OpenGL)**, **Tokio**, dan tetap memanfaatkan **`yt-dlp`** sebagai mesin ekstraktor karena pembaruannya yang sangat rutin — tanpa WebView, tanpa Chromium, tanpa Node.js, tanpa akun, dan tanpa telemetri.
+Dibangun secara penuh menggunakan **Full Rust** + antarmuka grafis native **`egui`** (Win32 GDI murni di Windows, `ANativeWindow` native di Android, `eframe` OpenGL di macOS & Linux), **Tokio**, dan mesin ekstraksi/unduhan kilat murni Rust (plus fallback **`yt-dlp`** di desktop untuk pembaruan rutin), tanpa WebView, tanpa Chromium, tanpa Node.js, tanpa akun, dan tanpa telemetri.
 
 <p>
   <a href="https://github.com/doaibu0000000/Simpan/releases/latest">
@@ -34,7 +34,7 @@ Dibangun secara penuh menggunakan **Full Rust** + antarmuka grafis native **`egu
 
 <br />
 
-<img src="./docs/assets/simpan-preview.png" alt="Tampilan Minimalis Gelap Simpan" width="420" />
+<img src="./docs/assets/simpan-preview.png" alt="Tampilan Gelap Modern Simpan" width="640" />
 
 </div>
 
@@ -44,9 +44,9 @@ Dibangun secara penuh menggunakan **Full Rust** + antarmuka grafis native **`egu
 
 Mulai versi **2.0.0**, seluruh bagian Simpan ditulis ulang secara total menggunakan **100% Rust** dengan antarmuka grafis native **`egui`**:
 
-- **Super Cepat & Sangat Ringan:** Tanpa WebView2, WebKitGTK, Electron, Chromium, Node.js, maupun beban driver OpenGL 3D di Windows & Android (renderer CPU murni Rust `Win32 GDI` & `ANativeWindow`). Di desktop terbuka dalam ~150 ms, hanya memakan **~1–5 MB RAM** saat diam maupun setelah selesai mengunduh banyak video, berukuran **~2,3 MB** terpasang (**~1,1 MB** installer `Setup.exe`). Di Android, berkas **`.apk` ultra-ringan (~2 MB)** berjalan 100% murni Rust + `MediaMuxer` bawaan OS tanpa membundel Python/FFmpeg puluhan MB!
-- **Satu Berkas Biner Native:** Seluruh logika, jaringan HTTP (`ureq`), dekode thumbnail (`image`), dialog berkas OS (`rfd`), clipboard (`arboard`), dan penyimpanan lokal terkompilasi menjadi satu berkas biner Rust yang ramping.
-- **Tetap Memakai `yt-dlp`:** Platform media sosial sangat sering mengubah protokol dan struktur halamannya. Dengan tetap menggunakan binary `yt-dlp` eksternal yang bisa diperbarui satu klik langsung dari aplikasi (`yt-dlp -U`), Simpan selalu sigap mengikuti pembaruan terbaru dari komunitas `yt-dlp`.
+- **Super Cepat & Sangat Ringan:** Tanpa WebView2, WebKitGTK, Electron, Chromium, Node.js, maupun beban driver OpenGL 3D di Windows & Android (renderer CPU murni Rust `Win32 GDI` & `ANativeWindow`). Di desktop terbuka dalam ~150 ms, hanya memakan **~1-5 MB RAM** saat diam maupun setelah selesai mengunduh banyak video, berukuran **~2,9 MB** terpasang (**~1,4 MB** installer `Setup.exe`). Di Android, berkas **`.apk` ultra-ringan (~1,7 MB)** berjalan 100% murni Rust + `MediaCodec`/`MediaMuxer` bawaan OS tanpa membundel Python/FFmpeg puluhan MB.
+- **Mesin Unduhan Paralel Stabil Hingga 100%:** Didukung ekstraktor kilat murni Rust di semua 7 platform, worker HTTP Range adaptif, **dynamic tail bisection ala IDM** hingga `128 KiB`, eviksi soket lambat otomatis, dan hedging straggler ekor agar kecepatan tetap kencang dari 0% sampai 100% tanpa melambat di bagian akhir.
+- **Tetap Memakai `yt-dlp` di Desktop:** Platform media sosial sangat sering mengubah protokol dan struktur halamannya. Dengan dukungan fallback binary `yt-dlp` eksternal yang terpasang otomatis dan bisa diperbarui satu klik langsung dari aplikasi (`yt-dlp -U`), Simpan selalu sigap mengikuti pembaruan terbaru dari komunitas `yt-dlp`.
 
 ---
 
@@ -56,13 +56,13 @@ Simpan mendeteksi, memvalidasi, dan menormalisasi tautan publik secara otomatis 
 
 | Platform | Konten yang Didukung | Tautan Pendek & Fitur Khusus |
 | --- | --- | --- |
-| **TikTok** | Video vertikal 9:16 (MP4 H.264), suara publik (MP3/M4A) | `vm.tiktok.com`, `vt.tiktok.com`, penamaan audio rapi |
-| **YouTube** | Video hingga 4K, Shorts, Audio MP3/M4A, subtitle publik, playlist | `youtu.be`, subtitle `.SRT` & tertanam (CC), **Pemilih Playlist** interaktif |
-| **Instagram** | Reels & postingan Carousel banyak klip | Tautan `/share/`, **Pemilih Multi-Media** (`--playlist-items`) |
-| **Facebook** | Watch, Reels, video halaman publik & klip pendek | `fb.watch`, pembersihan judul otomatis |
-| **X (Twitter)** | Video publik & GIF animasi | `x.com` & `twitter.com`, sanitasi nama berkas aman |
-| **Pinterest** | Video Pin publik & GIF animasi | `pin.it`, domain regional (`id.pinterest.com`, `pinterest.co.id`, dll.) |
-| **Threads** | Video tunggal & postingan multi-media | `threads.com` & `threads.net`, fallback publik murni Rust |
+| **TikTok** | Video vertikal 9:16 (MP4 H.264), slideshow foto HD, suara publik (MP3/M4A) | `vm.tiktok.com`, `vt.tiktok.com`, ekstraktor 3 lapis & album foto |
+| **YouTube** | Video hingga 4K, Shorts, postingan foto komunitas, Audio MP3/M4A, subtitle, playlist | `youtu.be`, `/post/`, `/show/VL...`, subtitle `.SRT` & CC, **Pemilih Playlist** |
+| **Instagram** | Reels, foto HD & postingan Carousel banyak klip/foto | Tautan `/share/`, **Pemilih Multi-Media** & unduh album 1 kartu |
+| **Facebook** | Watch, Reels, video halaman publik, foto & album publik | `fb.watch`, `/share/v/`, pembersihan judul otomatis |
+| **X (Twitter)** | Video publik, foto HD multi-gambar & GIF animasi | `x.com` & `twitter.com`, sanitasi nama berkas aman |
+| **Pinterest** | Video Pin publik, foto HD, idea carousel & GIF animasi | `pin.it`, konversi HEIC otomatis & domain regional |
+| **Threads** | Video tunggal, foto HD & postingan multi-media | `threads.com`, `threads.net` & `/share/`, ekstraktor publik murni Rust |
 
 ---
 
@@ -82,7 +82,8 @@ Simpan mendeteksi, memvalidasi, dan menormalisasi tautan publik secara otomatis 
 - **100% Lokal Tanpa Cloud:** Pengaturan (`settings.json`) dan riwayat unduhan hingga 500 entri (`history.json`) disimpan secara atomik langsung di perangkat Anda, lengkap dengan pencarian instan, filter 7 platform, dan unduh ulang satu klik.
 - **Dokter Dependensi & Pembaruan `yt-dlp`:** Mendeteksi keberadaan `yt-dlp` dan `FFmpeg`, memeriksa usia rilis CalVer `yt-dlp`, menyediakan panduan pemasangan per sistem operasi, dan memperbarui `yt-dlp` langsung dari aplikasi.
 - **Pengaturan Jaringan & Cookies Opsional:** Atur batas kecepatan (`--limit-rate`, mis. `500K`, `2M`, `10M`), proxy (`http://`, `https://`, `socks4://`, `socks5://`, `socks5h://`), serta cookies browser atau berkas `cookies.txt` (mati secara bawaan) dengan penyamaran kredensial otomatis di laporan diagnostik.
-- **Tema & Pintasan Papan Ketik:** Pilihan tema **Gelap (AlurStudio Cyan)** dan **Terang**, pemantau clipboard opt-in (mati secara bawaan demi privasi), serta pintasan cepat (`Ctrl+L`/`Ctrl+K`, `Ctrl+H`, `Ctrl+B`, `Ctrl+,`, `F1`, `Esc`).
+- **Penampil Foto HD & Pemutar Video Bawaan:** Pratinjau foto layar penuh dengan pinch-to-zoom hingga `5x`, geser realtime, dan ceklis pilihan sinkron; pemutar video layar penuh bawaan di Android tanpa popup pilih aplikasi.
+- **Navigasi Modern & Pintasan Papan Ketik:** Antarmuka gelap terpadu dengan gulir seret **klik kiri tahan + geser** berinersia halus di desktop, pemantau clipboard opt-in (mati secara bawaan demi privasi), serta pintasan cepat (`Ctrl+L`/`Ctrl+K`, `Ctrl+H`, `Ctrl+B`, `Ctrl+,`, `F1`, `Esc`).
 
 ---
 
@@ -90,19 +91,20 @@ Simpan mendeteksi, memvalidasi, dan menormalisasi tautan publik secara otomatis 
 
 ### 1. Unduh & Pasang Aplikasi Simpan
 
-Unduh berkas siap pasang terbaru melalui halaman [**Rilis GitHub**](https://github.com/doaibu0000000/simpan/releases/latest) — **tidak perlu ekstrak `.zip` lagi**:
+Unduh berkas siap pasang terbaru melalui halaman [**Rilis GitHub**](https://github.com/doaibu0000000/simpan/releases/latest) tanpa perlu ekstrak `.zip`:
 
 | Sistem Operasi | Berkas Rilis | Cara Pakai |
 | --- | --- | --- |
-| **Windows (x64)** | **`Simpan-*-windows-x64-Setup.exe`** | Klik dua kali → **Install** (otomatis buat shortcut Desktop & Start Menu, tanpa perlu hak Admin/WebView2) |
-| **macOS (Apple Silicon)** | `Simpan-*-macos-arm64.dmg` | Buka `.dmg` → tarik **Simpan** ke folder **Applications** |
+| **Windows (x64)** | **`Simpan-*-windows-x64-Setup.exe`** | Klik dua kali lalu **Instal** (otomatis buat pintasan Desktop & Start Menu, tanpa perlu hak Admin/WebView2) |
+| **Android (ARM64)** | **`Simpan-*-android-arm64.apk`** | Buka berkas `.apk` lalu **Pasang** (100% Full Rust ~1,7 MB, simpan otomatis ke `Download/Simpan`) |
+| **macOS (Apple Silicon)** | `Simpan-*-macos-arm64.dmg` | Buka `.dmg` lalu tarik **Simpan** ke folder **Applications** |
 | **Linux (Ubuntu / Debian x64)** | `Simpan-*-linux-x64.deb` | Klik dua kali atau jalankan `sudo apt install ./Simpan-*-linux-x64.deb` |
 
-### 2. Dependensi `yt-dlp` & `FFmpeg` — Terpasang Otomatis!
+### 2. Dependensi `yt-dlp` & `FFmpeg` (Terpasang Otomatis di Desktop)
 
 Anda **tidak perlu memasang `yt-dlp`, `FFmpeg`, maupun Visual C++ Redistributable secara manual**. Mulai versi **2.4.0**:
 - Saat memasang lewat **`Simpan-*-windows-x64-Setup.exe`** (maupun saat pertama kali membuka aplikasi Simpan di Windows, macOS, atau Linux), Simpan otomatis memeriksa apakah `yt-dlp` dan `FFmpeg` sudah tersedia di komputer.
-- Jika belum ada, Simpan otomatis mengunduh dan memasangnya di latar belakang tanpa hak Admin dan tanpa perlu restart — cukup pasang dan langsung pakai!
+- Jika belum ada, Simpan otomatis mengunduh dan memasangnya di latar belakang tanpa hak Admin dan tanpa perlu restart, cukup pasang dan langsung pakai.
 - Jika ingin memasang secara manual (misalnya untuk lingkungan offline), perintah per sistem operasi tetap tersedia di bawah:
 
 <details open>
@@ -219,10 +221,10 @@ Untuk penjelasan teknis lebih mendalam, silakan baca [**docs/ARSITEKTUR.md**](./
 
 ## Dokumentasi & Kontribusi
 
-- [**Panduan Pengguna**](./docs/PANDUAN_PENGGUNA.md) — Panduan lengkap fitur, pintasan papan ketik, pengaturan jaringan, dan solusi kendala.
-- [**Arsitektur**](./docs/ARSITEKTUR.md) — Gambaran arsitektur Full Rust + `egui`, alur data asinkron, dan struktur modul.
-- [**Catatan Perubahan**](./CHANGELOG.md) — Riwayat versi dan pembaruan rilis.
-- [**Panduan Kontribusi**](./CONTRIBUTING.md) — Cara menyiapkan lingkungan lokal, menjalankan tes, dan mengirim *Pull Request*.
+- [**Panduan Pengguna**](./docs/PANDUAN_PENGGUNA.md): Panduan lengkap fitur, pintasan papan ketik, pengaturan jaringan, dan solusi kendala.
+- [**Arsitektur**](./docs/ARSITEKTUR.md): Gambaran arsitektur Full Rust + `egui`, alur data asinkron, dan struktur modul.
+- [**Catatan Perubahan**](./CHANGELOG.md): Riwayat versi dan pembaruan rilis.
+- [**Panduan Kontribusi**](./CONTRIBUTING.md): Cara menyiapkan lingkungan lokal, menjalankan tes, dan mengirim *Pull Request*.
 
 ### Ucapan Terima Kasih
 

@@ -4,6 +4,8 @@
 //! - Mendukung penulisan langsung ke buffer dengan `stride` sewenang-wenang (zero-copy ke `ANativeWindow_Buffer` Android).
 //! - Menggunakan tata urutan piksel native (`BGRA` di Windows, `RGBA` di Android) dan piramida mipmap CPU ringkas.
 
+#![cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
+
 use std::collections::HashMap;
 
 use egui::epaint::{ImageData, ImageDelta, Mesh, Primitive, Vertex};
