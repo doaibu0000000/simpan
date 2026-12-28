@@ -10,13 +10,14 @@
 //! - Bila terjadi kondisi tak terduga (URL kedaluwarsa 403/410, server tidak mendukung Range, dll.),
 //!   mengembalikan `FastDownloadError::FallbackToYtDlp` agar runner otomatis beralih ke `yt-dlp`.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "android"))]
@@ -62,18 +63,26 @@ const ADAPTIVE_SCALE_UP_THRESHOLD_BPS: f64 = 5_500_000.0;
 /// terbukti tercepat di CDN YouTube tanpa memicu throttling > 10 MiB).
 const SUSTAINED_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const LARGE_FILE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-/// Ukuran chunk ekor (1 MiB untuk 12 MiB terakhir) agar seluruh worker tiba bersama di garis akhir.
-const TAIL_ZONE_BYTES: u64 = 12 * 1024 * 1024;
-const TAIL_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Zona ekor progresif (8 MiB terakhir): 6 MiB pertama dipecah ke 512 KiB dan 2 MiB penghujung
+/// dipecah ke 256 KiB, dipadukan dengan pembelahan chunk dinamis (*dynamic tail bisection*)
+/// ala IDM agar kecepatan tidak pernah merosot ke KB/dtk pada 98-99,9%.
+const TAIL_ZONE_BYTES: u64 = 8 * 1024 * 1024;
+const TAIL_CHUNK_BYTES: u64 = 512 * 1024;
+const MICRO_TAIL_ZONE_BYTES: u64 = 2 * 1024 * 1024;
+const MICRO_TAIL_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Sisa byte minimum pada chunk aktif agar worker yang sudah selesai otomatis membelahnya
+/// menjadi dua (masing-masing >= 256 KiB) secara dinamis ala IDM.
+const MIN_BISECT_REMAINING_BYTES: u64 = 512 * 1024;
 
 /// Batas retry tangguh per chunk pada gagal keras (8x) dan batas lanjut-offset tanpa buang byte
 /// (16x) saat sinyal lemah/terputus di tengah chunk agar tidak pernah fallback premature ke yt-dlp.
 const MAX_CHUNK_RETRIES: usize = 8;
 const MAX_CHUNK_RESUME_SEGMENTS: usize = 16;
 
-/// Ambang keterlambatan (ms) sebelum worker menganggur otomatis membalap (hedging) chunk lambat
-/// di ujung unduhan pada jaringan tidak stabil.
-const STRAGGLER_HEDGE_AFTER_MS: u64 = 2200;
+/// Ambang keterlambatan (ms) sebelum worker menganggur otomatis membalap (hedging) chunk kecil
+/// terakhir yang tersendat di ujung 99% pada jaringan tidak stabil.
+const STRAGGLER_HEDGE_AFTER_MS: u64 = 1200;
 
 /// Jumlah soket Keep-Alive yang dipanaskan lebih dulu ke host CDN saat modal kualitas terbuka.
 const CDN_PREWARM_SOCKETS: usize = 4;
@@ -455,13 +464,20 @@ fn build_progressive_chunks(total_bytes: u64) -> (usize, Vec<(u64, u64)>) {
         } else {
             SUSTAINED_CHUNK_BYTES
         };
-        let tail_start = if total_bytes >= 32 * 1024 * 1024 {
+        let tail_start = if total_bytes >= 16 * 1024 * 1024 {
             total_bytes.saturating_sub(TAIL_ZONE_BYTES)
         } else {
             total_bytes
         };
+        let micro_tail_start = if total_bytes >= 8 * 1024 * 1024 {
+            total_bytes.saturating_sub(MICRO_TAIL_ZONE_BYTES)
+        } else {
+            total_bytes
+        };
         while cursor < total_bytes {
-            let step = if cursor >= tail_start {
+            let step = if cursor >= micro_tail_start {
+                MICRO_TAIL_CHUNK_BYTES
+            } else if cursor >= tail_start {
                 TAIL_CHUNK_BYTES
             } else {
                 sustained_chunk
@@ -635,8 +651,9 @@ pub async fn run_fast_download(
         let (ptx, prx) = tokio::sync::mpsc::unbounded_channel::<DownloadProgress>();
         let ticker = tokio::spawn(async move {
             let started = Instant::now();
+            let mut speed_window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(24);
+            speed_window.push_back((started, 0));
             let mut last_sample_time = started;
-            let mut last_sample_bytes = 0u64;
             let mut smoothed_speed: f64 = 0.0;
             let mut peak_percent: f64 = 0.0;
             let mut peak_downloaded: u64 = 0;
@@ -659,17 +676,28 @@ pub async fn run_fast_download(
                 let dl = dl_counter.load(Ordering::Relaxed);
                 let tot = tot_counter.load(Ordering::Relaxed);
 
-                let dt = now.duration_since(last_sample_time).as_secs_f64();
-                if dt >= 0.15 {
-                    let delta_b = dl.saturating_sub(last_sample_bytes);
-                    let inst_speed = delta_b as f64 / dt;
-                    smoothed_speed = if smoothed_speed <= 0.0 {
-                        inst_speed
-                    } else {
-                        smoothed_speed * 0.62 + inst_speed * 0.38
-                    };
+                // Jendela bergulir 1,0 detik agar pembacaan kecepatan real-time tetap stabil dan
+                // tidak anjlok palsu ke KB/dtk akibat jeda paket sesaat 150 ms.
+                if now.duration_since(last_sample_time) >= Duration::from_millis(60) {
+                    speed_window.push_back((now, dl));
                     last_sample_time = now;
-                    last_sample_bytes = dl;
+                    while speed_window.len() > 2
+                        && now.duration_since(speed_window.front().unwrap().0)
+                            > Duration::from_secs(1)
+                    {
+                        speed_window.pop_front();
+                    }
+                    if let Some(&(old_t, old_b)) = speed_window.front() {
+                        let win_dt = now.duration_since(old_t).as_secs_f64();
+                        if win_dt >= 0.18 {
+                            let win_speed = dl.saturating_sub(old_b) as f64 / win_dt;
+                            smoothed_speed = if smoothed_speed <= 0.0 {
+                                win_speed
+                            } else {
+                                smoothed_speed * 0.35 + win_speed * 0.65
+                            };
+                        }
+                    }
                 }
 
                 let elapsed = now.duration_since(started).as_secs_f64().max(0.05);
@@ -1564,16 +1592,16 @@ async fn download_stream_parallel(
         })?;
         let shared_file = Arc::new(prealloc);
 
-        let total_chunks = chunk_vec.len();
-        let slots: Arc<Vec<ChunkSlot>> = Arc::new(
+        let initial_chunk_count = chunk_vec.len();
+        let slots: Arc<RwLock<Vec<Arc<ChunkSlot>>>> = Arc::new(RwLock::new(
             chunk_vec
                 .into_iter()
-                .map(|(start, end)| ChunkSlot::new(start, end))
+                .map(|(start, end)| Arc::new(ChunkSlot::new(start, end)))
                 .collect(),
-        );
+        ));
         let stream_started = Instant::now();
         let next_chunk = Arc::new(AtomicUsize::new(0));
-        let remaining_chunks = Arc::new(AtomicUsize::new(total_chunks));
+        let remaining_chunks = Arc::new(AtomicUsize::new(initial_chunk_count));
         let tail_watchers = Arc::new(AtomicUsize::new(0));
         let stream_done_notify = Arc::new(Notify::new());
         let aborted_error: Arc<Mutex<Option<FastDownloadError>>> = Arc::new(Mutex::new(None));
@@ -1640,15 +1668,30 @@ async fn download_stream_parallel(
                     }
 
                     let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if let Some(slot) = slots_ref.get(idx) {
-                        let elapsed_ms = (stream_started.elapsed().as_millis() as u64).max(1);
-                        slot.started_at_ms.store(elapsed_ms, Ordering::Relaxed);
+                    let claimed_slot: Option<Arc<ChunkSlot>> = if idx < initial_chunk_count {
+                        let slot = slots_ref
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(idx)
+                            .cloned();
+                        if let Some(ref s) = slot {
+                            let elapsed_ms = (stream_started.elapsed().as_millis() as u64).max(1);
+                            s.started_at_ms.store(elapsed_ms, Ordering::Relaxed);
+                        }
+                        slot
+                    } else {
+                        // Antrean awal habis: belah 2 sisa chunk aktif terbesar secara dinamis
+                        // ala IDM agar semua worker tetap menyedot paralel hingga 99,9%!
+                        let now_ms = (stream_started.elapsed().as_millis() as u64).max(1);
+                        try_bisect_largest_active_slot(&slots_ref, &rem_ref, now_ms)
+                    };
 
+                    if let Some(slot) = claimed_slot {
                         match download_single_chunk(
                             &agent,
                             &src_ref,
                             file_ref.as_ref(),
-                            slot,
+                            &slot,
                             &mut buf,
                             &dl_ref,
                             &stream_dl_ref,
@@ -1671,9 +1714,9 @@ async fn download_stream_parallel(
                         }
                     }
 
-                    // Antrean utama habis: maksimal 2 worker siaga ringan memantau & membalap
-                    // chunk ekor lambat (> 2,2 dtk) agar sinyal tidak stabil tidak bikin stall!
-                    if watchers_ref.fetch_add(1, Ordering::AcqRel) >= 2 {
+                    // Semua chunk tersisa sudah < 512 KiB: maksimal 3 worker siaga memantau &
+                    // membalap chunk ekor terakhir (> 1,2 dtk) pada soket segar!
+                    if watchers_ref.fetch_add(1, Ordering::AcqRel) >= 3 {
                         return;
                     }
                     while !cancel_ref.load(Ordering::Relaxed)
@@ -1681,12 +1724,42 @@ async fn download_stream_parallel(
                         && rem_ref.load(Ordering::Acquire) > 0
                     {
                         let now_ms = (stream_started.elapsed().as_millis() as u64).max(1);
-                        if let Some(straggler) = pick_straggler_slot(&slots_ref, now_ms) {
+                        if let Some(bisected) =
+                            try_bisect_largest_active_slot(&slots_ref, &rem_ref, now_ms)
+                        {
+                            if let Err(err) = download_single_chunk(
+                                &agent,
+                                &src_ref,
+                                file_ref.as_ref(),
+                                &bisected,
+                                &mut buf,
+                                &dl_ref,
+                                &stream_dl_ref,
+                                &rem_ref,
+                                &done_notify_ref,
+                                &cancel_ref,
+                                &abort_ref,
+                                limiter_ref.as_deref(),
+                                &fb_flag,
+                                &fb_wake,
+                            ) {
+                                record_worker_error(&err_ref, &abort_ref, err);
+                                done_notify_ref.notify_waiters();
+                                let _g = gate_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                                gate_ref.1.notify_all();
+                                return;
+                            }
+                            continue;
+                        }
+                        if let Some((straggler, frozen_end)) =
+                            pick_straggler_slot(&slots_ref, now_ms)
+                        {
                             let _ = hedge_straggler_chunk(
                                 &agent,
                                 &src_ref,
                                 file_ref.as_ref(),
-                                straggler,
+                                &straggler,
+                                frozen_end,
                                 &mut buf,
                                 &dl_ref,
                                 &stream_dl_ref,
@@ -1699,7 +1772,7 @@ async fn download_stream_parallel(
                                 &fb_wake,
                             );
                         } else {
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(Duration::from_millis(80));
                         }
                     }
                     return;
@@ -1769,7 +1842,11 @@ async fn download_stream_parallel(
 
         // Jika tidak ada chunk lambat yang perlu dibalap, tunggu semua handle keluar rapi;
         // bila ada worker zombie yang sudah kalah balap, jangan blokir penyelesaian file!
-        let any_hedged = slots.iter().any(|s| s.hedged.load(Ordering::Relaxed));
+        let any_hedged = slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s.hedged.load(Ordering::Relaxed));
         if !any_hedged
             || abort_flag.load(Ordering::Acquire) && remaining_chunks.load(Ordering::Acquire) > 0
         {
@@ -1919,11 +1996,14 @@ fn record_worker_error(
     }
 }
 
-/// Status satu chunk untuk mendukung lanjut-offset tanpa buang byte dan balap straggler
-/// (*speculative tail hedging*) yang 100% bebas data race.
+/// Status satu chunk untuk mendukung lanjut-offset tanpa buang byte, pembelahan dinamis
+/// ala IDM (*dynamic tail bisection*), dan balap straggler (*speculative tail hedging*)
+/// yang 100% bebas data race.
 struct ChunkSlot {
     start: u64,
-    end: u64,
+    /// Batas akhir inklusif chunk ini; hanya boleh menyusut monotonik di bawah `write_guard`
+    /// saat worker lain membelah paruh belakang chunk ini.
+    end: AtomicU64,
     done: AtomicBool,
     hedged: AtomicBool,
     started_at_ms: AtomicU64,
@@ -1935,7 +2015,7 @@ impl ChunkSlot {
     fn new(start: u64, end: u64) -> Self {
         Self {
             start,
-            end,
+            end: AtomicU64::new(end),
             done: AtomicBool::new(false),
             hedged: AtomicBool::new(false),
             started_at_ms: AtomicU64::new(0),
@@ -1945,17 +2025,102 @@ impl ChunkSlot {
     }
 
     #[inline]
-    fn expected_len(&self) -> u64 {
-        self.end - self.start + 1
+    fn current_end(&self) -> u64 {
+        self.end.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn current_expected_len(&self) -> u64 {
+        self.current_end()
+            .saturating_sub(self.start)
+            .saturating_add(1)
     }
 }
 
-/// Memilih 1 chunk yang masih tertinggal paling lama (>= `STRAGGLER_HEDGE_AFTER_MS` & belum 85%)
-/// untuk dibalap pada soket segar tanpa membuang bandwidth di jalur yang sudah sehat.
-fn pick_straggler_slot(slots: &[ChunkSlot], now_ms: u64) -> Option<&ChunkSlot> {
-    let mut best: Option<(&ChunkSlot, u64)> = None;
-    for slot in slots {
-        if slot.done.load(Ordering::Acquire) || slot.hedged.load(Ordering::Relaxed) {
+/// Membelah 2 sisa byte yang belum tertulis pada chunk aktif terbesar (>= `MIN_BISECT_REMAINING_BYTES`)
+/// saat antrean utama habis, sehingga seluruh worker tetap bekerja paralel sampai garis akhir ala IDM.
+fn try_bisect_largest_active_slot(
+    slots: &RwLock<Vec<Arc<ChunkSlot>>>,
+    remaining_chunks: &AtomicUsize,
+    now_ms: u64,
+) -> Option<Arc<ChunkSlot>> {
+    let snapshot: Vec<Arc<ChunkSlot>> = slots.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut best: Option<(Arc<ChunkSlot>, u64)> = None;
+
+    for slot in snapshot {
+        if slot.done.load(Ordering::Acquire) || slot.hedged.load(Ordering::Acquire) {
+            continue;
+        }
+        if slot.started_at_ms.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let end = slot.current_end();
+        let cur_pos = slot
+            .start
+            .saturating_add(slot.written.load(Ordering::Acquire));
+        if end < cur_pos {
+            continue;
+        }
+        let rem = end - cur_pos + 1;
+        if rem < MIN_BISECT_REMAINING_BYTES {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, best_rem)| rem > *best_rem) {
+            best = Some((slot, rem));
+        }
+    }
+
+    let (candidate, _) = best?;
+    let stolen = {
+        let _g = candidate
+            .write_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if candidate.done.load(Ordering::Acquire) || candidate.hedged.load(Ordering::Acquire) {
+            return None;
+        }
+        let cur_end = candidate.current_end();
+        let cur_pos = candidate
+            .start
+            .saturating_add(candidate.written.load(Ordering::Acquire));
+        if cur_end < cur_pos {
+            return None;
+        }
+        let rem = cur_end - cur_pos + 1;
+        if rem < MIN_BISECT_REMAINING_BYTES {
+            return None;
+        }
+        let half = (rem / 2) & !4095u64;
+        if half < 256 * 1024 || half >= rem {
+            return None;
+        }
+        let split_at = cur_pos + half;
+        // Wajib tambah `remaining_chunks` lebih dulu sebelum menyusutkan batas `candidate.end`
+        // agar penghitung sisa chunk tidak pernah turun ke 0 sebelum paruh curian selesai!
+        remaining_chunks.fetch_add(1, Ordering::AcqRel);
+        candidate.end.store(split_at - 1, Ordering::Release);
+        let new_slot = Arc::new(ChunkSlot::new(split_at, cur_end));
+        new_slot.started_at_ms.store(now_ms, Ordering::Relaxed);
+        new_slot
+    };
+
+    slots
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::clone(&stolen));
+    Some(stolen)
+}
+
+/// Memilih 1 chunk kecil yang masih tertinggal paling lama (>= `STRAGGLER_HEDGE_AFTER_MS` & belum 85%)
+/// dan mengunci batas akhirnya di bawah `write_guard` agar 100% eksklusif terhadap pembelahan dinamis.
+fn pick_straggler_slot(
+    slots: &RwLock<Vec<Arc<ChunkSlot>>>,
+    now_ms: u64,
+) -> Option<(Arc<ChunkSlot>, u64)> {
+    let snapshot: Vec<Arc<ChunkSlot>> = slots.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut best: Option<(Arc<ChunkSlot>, u64)> = None;
+    for slot in snapshot {
+        if slot.done.load(Ordering::Acquire) || slot.hedged.load(Ordering::Acquire) {
             continue;
         }
         let started = slot.started_at_ms.load(Ordering::Relaxed);
@@ -1966,21 +2131,27 @@ fn pick_straggler_slot(slots: &[ChunkSlot], now_ms: u64) -> Option<&ChunkSlot> {
         if age < STRAGGLER_HEDGE_AFTER_MS {
             continue;
         }
-        let expected = slot.expected_len().max(1);
-        let written = slot.written.load(Ordering::Relaxed);
+        let expected = slot.current_expected_len().max(1);
+        let written = slot.written.load(Ordering::Acquire);
         if written.saturating_mul(100) / expected >= 85 {
             continue;
         }
-        if best.is_none_or(|(_, best_age)| age > best_age) {
+        if best.as_ref().is_none_or(|(_, best_age)| age > *best_age) {
             best = Some((slot, age));
         }
     }
     let (candidate, _) = best?;
-    if !candidate.hedged.swap(true, Ordering::AcqRel) && !candidate.done.load(Ordering::Acquire) {
-        Some(candidate)
-    } else {
-        None
-    }
+    let frozen_end = {
+        let _g = candidate
+            .write_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if candidate.done.load(Ordering::Acquire) || candidate.hedged.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        candidate.current_end()
+    };
+    Some((candidate, frozen_end))
 }
 
 #[inline]
@@ -2010,8 +2181,6 @@ fn download_single_chunk(
     first_byte_wake: &Notify,
 ) -> Result<(), FastDownloadError> {
     let start = slot.start;
-    let end = slot.end;
-    let expected_len = slot.expected_len();
     let base_url = source.url.trim();
     // Pada CDN YouTube (`googlevideo.com/videoplayback`), query `&range=start-end` menempuh
     // jalur DASH edge native YouTube (status 200 OK langsung tanpa overhead header Range).
@@ -2029,6 +2198,8 @@ fn download_single_chunk(
         if abort_flag.load(Ordering::Relaxed) || slot.done.load(Ordering::Acquire) {
             return Ok(());
         }
+        let end = slot.current_end();
+        let expected_len = end.saturating_sub(start).saturating_add(1);
         if chunk_written >= expected_len {
             let _g = slot.write_guard.lock().unwrap_or_else(|e| e.into_inner());
             mark_slot_completed(slot, remaining_chunks, done_notify);
@@ -2111,9 +2282,12 @@ fn download_single_chunk(
             if abort_flag.load(Ordering::Relaxed) || slot.done.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let remaining = (expected_len - chunk_written) as usize;
+            let cur_expected = slot.current_expected_len();
+            let remaining = cur_expected.saturating_sub(chunk_written) as usize;
             if remaining == 0 {
-                break;
+                let _g = slot.write_guard.lock().unwrap_or_else(|e| e.into_inner());
+                mark_slot_completed(slot, remaining_chunks, done_notify);
+                return Ok(());
             }
             let max_slice = if !first_byte_notified.load(Ordering::Relaxed) {
                 INITIAL_READ_BUF_BYTES
@@ -2128,32 +2302,41 @@ fn download_single_chunk(
                         limiter.acquire(n, cancel_flag);
                     }
                     let write_offset = start + chunk_written;
-                    let completed_by_peer = {
+                    let finished_now = {
                         let _g = slot.write_guard.lock().unwrap_or_else(|e| e.into_inner());
                         if slot.done.load(Ordering::Acquire) {
                             true
                         } else {
-                            write_all_at(file, write_offset, &buf[..n]).map_err(|e| {
-                                FastDownloadError::FallbackToYtDlp(format!(
-                                    "Gagal menulis chunk ke disk: {e}"
-                                ))
-                            })?;
-                            chunk_written += n as u64;
-                            attempt_written += n as u64;
-                            slot.written.store(chunk_written, Ordering::Relaxed);
-                            downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            stream_dl_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            if chunk_written >= expected_len {
-                                mark_slot_completed(slot, remaining_chunks, done_notify);
+                            // Baca ulang `end` di bawah lock agar bila worker lain baru saja
+                            // membelah paruh belakang slot ini, tidak 1 byte pun menulis melampaui batas.
+                            let locked_expected = slot.current_expected_len();
+                            let allowed = locked_expected.saturating_sub(chunk_written) as usize;
+                            let write_n = n.min(allowed);
+                            if write_n > 0 {
+                                write_all_at(file, write_offset, &buf[..write_n]).map_err(|e| {
+                                    FastDownloadError::FallbackToYtDlp(format!(
+                                        "Gagal menulis chunk ke disk: {e}"
+                                    ))
+                                })?;
+                                chunk_written += write_n as u64;
+                                attempt_written += write_n as u64;
+                                slot.written.store(chunk_written, Ordering::Release);
+                                downloaded_bytes.fetch_add(write_n as u64, Ordering::Relaxed);
+                                stream_dl_bytes.fetch_add(write_n as u64, Ordering::Relaxed);
                             }
-                            false
+                            if chunk_written >= locked_expected {
+                                mark_slot_completed(slot, remaining_chunks, done_notify);
+                                true
+                            } else {
+                                false
+                            }
                         }
                     };
-                    if completed_by_peer {
-                        return Ok(());
-                    }
                     if !first_byte_notified.swap(true, Ordering::Relaxed) {
                         first_byte_wake.notify_waiters();
+                    }
+                    if finished_now {
+                        return Ok(());
                     }
                 }
                 Err(e) => {
@@ -2166,7 +2349,8 @@ fn download_single_chunk(
         if slot.done.load(Ordering::Acquire) {
             return Ok(());
         }
-        if read_failed.is_none() && chunk_written == expected_len {
+        let latest_expected = slot.current_expected_len();
+        if read_failed.is_none() && chunk_written >= latest_expected {
             let _g = slot.write_guard.lock().unwrap_or_else(|e| e.into_inner());
             mark_slot_completed(slot, remaining_chunks, done_notify);
             return Ok(());
@@ -2189,20 +2373,21 @@ fn download_single_chunk(
 
         return Err(FastDownloadError::FallbackToYtDlp(
             read_failed.unwrap_or_else(|| {
-                format!("Chunk tidak lengkap ({chunk_written}/{expected_len} byte)")
+                format!("Chunk tidak lengkap ({chunk_written}/{latest_expected} byte)")
             }),
         ));
     }
 }
 
-/// Membalap 1 chunk lambat (straggler) pada koneksi baru ke buffer lokal lalu menulis atomik
-/// hanya jika pembalap lebih dulu selesai daripada worker utama (0 data race, 0 efek bila kalah).
+/// Membalap 1 chunk lambat (straggler) pada koneksi baru mulai dari offset terakhir yang belum
+/// tertulis, lalu menulis atomik hanya jika pembalap lebih dulu selesai (0 data race, 0 efek bila kalah).
 #[allow(clippy::too_many_arguments)]
 fn hedge_straggler_chunk(
     agent: &ureq::Agent,
     source: &DirectStreamSource,
     file: &File,
     slot: &ChunkSlot,
+    frozen_end: u64,
     buf: &mut [u8],
     downloaded_bytes: &AtomicU64,
     stream_dl_bytes: &AtomicU64,
@@ -2215,23 +2400,30 @@ fn hedge_straggler_chunk(
     first_byte_wake: &Notify,
 ) -> Result<(), ()> {
     let start = slot.start;
-    let end = slot.end;
-    let expected_len = slot.expected_len();
+    let end = frozen_end;
+    let expected_len = end.saturating_sub(start).saturating_add(1);
     if expected_len > LARGE_FILE_CHUNK_BYTES {
         return Err(());
     }
+    let hedge_written_base = slot.written.load(Ordering::Acquire).min(expected_len);
+    if hedge_written_base >= expected_len {
+        return Ok(());
+    }
+    let hedge_start = start + hedge_written_base;
+    let hedge_len = end - hedge_start + 1;
+
     let base_url = source.url.trim();
     let use_yt_query_range =
         base_url.contains("googlevideo.com/videoplayback") && !base_url.contains("range=");
 
     let mut req = if use_yt_query_range {
         let sep = if base_url.contains('?') { '&' } else { '?' };
-        let ranged_url = format!("{base_url}{sep}range={start}-{end}");
+        let ranged_url = format!("{base_url}{sep}range={hedge_start}-{end}");
         agent.get(&ranged_url).header("Accept-Encoding", "identity")
     } else {
         agent
             .get(base_url)
-            .header("Range", format!("bytes={start}-{end}"))
+            .header("Range", format!("bytes={hedge_start}-{end}"))
             .header("Accept-Encoding", "identity")
     };
     for (k, v) in &source.http_headers {
@@ -2252,16 +2444,16 @@ fn hedge_straggler_chunk(
     }
 
     let mut reader = response.into_body().into_reader();
-    let mut hedge_data = Vec::with_capacity(expected_len as usize);
+    let mut hedge_data = Vec::with_capacity(hedge_len as usize);
 
-    while (hedge_data.len() as u64) < expected_len {
+    while (hedge_data.len() as u64) < hedge_len {
         if cancel_flag.load(Ordering::Relaxed)
             || abort_flag.load(Ordering::Relaxed)
             || slot.done.load(Ordering::Acquire)
         {
             return Ok(());
         }
-        let rem = (expected_len as usize) - hedge_data.len();
+        let rem = (hedge_len as usize) - hedge_data.len();
         let to_read = rem.min(buf.len());
         match reader.read(&mut buf[..to_read]) {
             Ok(0) => return Err(()),
@@ -2279,7 +2471,7 @@ fn hedge_straggler_chunk(
     if slot.done.load(Ordering::Acquire) {
         return Ok(());
     }
-    if write_all_at(file, start, &hedge_data).is_err() {
+    if write_all_at(file, hedge_start, &hedge_data).is_err() {
         return Err(());
     }
     let prev_written = slot.written.swap(expected_len, Ordering::AcqRel);
@@ -2674,6 +2866,121 @@ mod tests {
             "worker wajib melanjutkan tepat dari offset terputus tanpa membuang byte"
         );
         let saved = fs::read(outcome.output_path.unwrap()).unwrap();
+        assert_eq!(saved, *payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dynamic_tail_bisection_splits_slow_tail_chunk_with_exact_bytes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // 2,5 MiB -> ramp-up: 256K, 256K, 1M, 1M; chunk terakhir (1,5M..2,5M) berukuran 1 MiB
+        let size = (2 * 1024 + 512) * 1024;
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..size).map(|i| ((i * 37 + 11) % 251) as u8).collect());
+        let payload_srv = Arc::clone(&payload);
+        let saw_bisected_start = Arc::new(AtomicBool::new(false));
+        let saw_bisected_srv = Arc::clone(&saw_bisected_start);
+        let slow_tail_start = (1024 + 512) * 1024; // 1.5 MiB
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp");
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let data = Arc::clone(&payload_srv);
+                let saw_bisect = Arc::clone(&saw_bisected_srv);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut req_buf = [0u8; 2048];
+                    let n = match stream.read(&mut req_buf) {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = data.len() - 1;
+                    for line in req_str.lines() {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(rest) = lower.strip_prefix("range: bytes=") {
+                            let parts: Vec<&str> = rest.trim().split('-').collect();
+                            if parts.len() == 2 {
+                                start = parts[0].parse().unwrap_or(0);
+                                end = parts[1].parse().unwrap_or(data.len() - 1);
+                            }
+                        }
+                    }
+                    let end = end.min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    // Permintaan yang mulai di dalam zona chunk 1 MiB terakhir membuktikan pembelahan dinamis terjadi!
+                    if start > slow_tail_start {
+                        saw_bisect.store(true, Ordering::Relaxed);
+                    }
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    if start == slow_tail_start {
+                        // Simulasikan 1 worker ekor melambat (~160 KB/s) agar worker menganggur membelahnya!
+                        for part in slice.chunks(32 * 1024) {
+                            if stream.write_all(part).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    } else {
+                        let _ = stream.write_all(slice);
+                        let _ = stream.flush();
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "simpan_bisect_test_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let plan = FastDownloadPlan {
+            filename_stem: "Tail Bisection Test".to_string(),
+            mode: FastDownloadMode::SingleStream {
+                stream: DirectStreamSource {
+                    url: format!("http://{addr}/video.mp4"),
+                    http_headers: Vec::new(),
+                    filesize_bytes: Some(payload.len() as u64),
+                    extension: "mp4".to_string(),
+                },
+                output_ext: "mp4".to_string(),
+            },
+        };
+
+        let sink = RecordingSink::default();
+        let outcome = run_fast_download(
+            "bisect-1",
+            &plan,
+            &dir.to_string_lossy(),
+            None,
+            None,
+            None,
+            &sink,
+            None,
+        )
+        .await
+        .expect("dynamic tail bisection harus menyelesaikan berkas secara utuh");
+
+        assert_eq!(outcome.status, DownloadStatus::Completed);
+        assert!(
+            saw_bisected_start.load(Ordering::Relaxed),
+            "worker menganggur wajib membelah chunk ekor lambat secara dinamis"
+        );
+        let saved = fs::read(outcome.output_path.unwrap()).unwrap();
+        assert_eq!(saved.len(), payload.len());
         assert_eq!(saved, *payload);
         let _ = fs::remove_dir_all(&dir);
     }
