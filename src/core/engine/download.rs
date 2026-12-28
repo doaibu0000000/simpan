@@ -365,16 +365,26 @@ pub fn build_download_args(options: &DownloadCommandOptions) -> Result<Vec<Strin
         output_template,
     ];
 
-    // Akselerasi paralel & ukuran chunk optimal saat fallback memakai `yt-dlp`
+    // Akselerasi paralel & retry tangguh saat fallback memakai `yt-dlp`
     if !is_subtitle_only {
         args.extend([
             "--concurrent-fragments".to_string(),
             "8".to_string(),
-            "--http-chunk-size".to_string(),
-            "8M".to_string(),
+            "--retries".to_string(),
+            "10".to_string(),
+            "--fragment-retries".to_string(),
+            "10".to_string(),
+            "--retry-sleep".to_string(),
+            "http:exp=1:10".to_string(),
             "--buffer-size".to_string(),
             "16K".to_string(),
         ]);
+
+        // Jangan pasang `--http-chunk-size` pada YouTube karena CDN `TVHTML5`/`WEB` YouTube
+        // sering membatasi kecepatan atau mengembalikan `HTTP Error 403: Forbidden` di batas chunk.
+        if parsed_url.platform != Platform::YouTube {
+            args.extend(["--http-chunk-size".to_string(), "8M".to_string()]);
+        }
 
         // Untuk YouTube, lewati manifest HLS (m3u8) yang berukuran estimasi fluktuatif dan lambat
         // agar fallback `yt-dlp` selalu mengunduh stream HTTPS DASH berukuran pasti (bebas progres mundur).
@@ -1141,6 +1151,8 @@ mod tests {
         let yt_best = build_download_args(&base_options(DownloadQualityPreset::Best)).unwrap();
         assert!(yt_best.contains(&"--extractor-args".to_string()));
         assert!(yt_best.contains(&"youtube:skip=hls".to_string()));
+        assert!(yt_best.contains(&"--retries".to_string()));
+        assert!(!yt_best.contains(&"--http-chunk-size".to_string()));
 
         // Format kustom DASH tetap melewati HLS
         let yt_dash = build_download_args(&base_options(DownloadQualityPreset::Custom(
@@ -1156,10 +1168,11 @@ mod tests {
         .unwrap();
         assert!(!yt_hls.contains(&"youtube:skip=hls".to_string()));
 
-        // Platform non-YouTube tidak menambahkan argumen youtube:skip=hls
+        // Platform non-YouTube tidak menambahkan argumen youtube:skip=hls dan tetap memakai chunk 8M
         let mut tt_opts = base_options(DownloadQualityPreset::Best);
         tt_opts.url = "https://www.tiktok.com/@creator/video/7345678901234567890".to_string();
         let tt_args = build_download_args(&tt_opts).unwrap();
         assert!(!tt_args.contains(&"youtube:skip=hls".to_string()));
+        assert!(tt_args.contains(&"--http-chunk-size".to_string()));
     }
 }

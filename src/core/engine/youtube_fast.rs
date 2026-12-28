@@ -8,6 +8,7 @@
 //! berupa livestream, dilindungi pembatasan khusus, atau jika respons API tidak lengkap.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,10 @@ const IOS_CLIENT_VERSION: &str = "20.10.4";
 const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
-/// Masa berlaku cache `visitorData` anonim publik YouTube (30 menit).
-const VISITOR_DATA_TTL: Duration = Duration::from_secs(1800);
+/// Masa berlaku cache `visitorData` anonim publik YouTube (8 menit) dan batas pemakaian
+/// berturut-turut (4 video) agar playlist panjang tidak memicu HTTP 403 dari satu sesi token.
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(480);
+const VISITOR_DATA_MAX_USES: usize = 4;
 
 /// Batas waktu cepat untuk jalur murni Rust agar tetap tangguh saat jaringan sibuk
 /// sebelum fallback ke `yt-dlp`.
@@ -40,6 +43,7 @@ static SHARED_YOUTUBE_AGENT: Mutex<Option<ureq::Agent>> = Mutex::new(None);
 
 /// Cache `visitorData` anonim publik (tanpa login/cookie) yang dipanaskan sekali saat startup.
 static CACHED_VISITOR_DATA: OnceLock<RwLock<Option<(Instant, String)>>> = OnceLock::new();
+static VISITOR_DATA_USES: AtomicUsize = AtomicUsize::new(0);
 
 fn shared_youtube_agent() -> ureq::Agent {
     let mut guard = SHARED_YOUTUBE_AGENT
@@ -53,6 +57,15 @@ fn shared_youtube_agent() -> ureq::Agent {
 /// Melepas pool koneksi TLS YouTube yang menganggur saat aplikasi diam.
 pub fn release_idle_youtube_pools() {
     if let Ok(mut guard) = SHARED_YOUTUBE_AGENT.lock() {
+        *guard = None;
+    }
+}
+
+/// Menghapus cache `visitorData` secara langsung (dipanggil saat CDN mengembalikan HTTP 403)
+/// agar permintaan berikutnya langsung memperoleh token sesi anonim YouTube yang benar-benar baru.
+pub fn invalidate_visitor_data_cache() {
+    VISITOR_DATA_USES.store(0, Ordering::Relaxed);
+    if let Ok(mut guard) = visitor_data_cache().write() {
         *guard = None;
     }
 }
@@ -106,7 +119,8 @@ fn get_or_fetch_visitor_data(
     if use_global_cache && !force_refresh {
         if let Ok(guard) = visitor_data_cache().read() {
             if let Some((stored_at, ref id)) = *guard {
-                if stored_at.elapsed() < VISITOR_DATA_TTL {
+                let uses = VISITOR_DATA_USES.fetch_add(1, Ordering::Relaxed);
+                if stored_at.elapsed() < VISITOR_DATA_TTL && uses < VISITOR_DATA_MAX_USES {
                     return Some(id.clone());
                 }
             }
@@ -115,6 +129,7 @@ fn get_or_fetch_visitor_data(
 
     let fresh = fetch_fresh_visitor_data(agent)?;
     if use_global_cache {
+        VISITOR_DATA_USES.store(1, Ordering::Relaxed);
         if let Ok(mut guard) = visitor_data_cache().write() {
             *guard = Some((Instant::now(), fresh.clone()));
         }

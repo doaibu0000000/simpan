@@ -4,9 +4,7 @@ use std::path::PathBuf;
 #[cfg(not(target_os = "android"))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_os = "android"))]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "android"))]
@@ -19,20 +17,20 @@ use crate::core::engine::download::DownloadCommandOptions;
 #[cfg(not(target_os = "android"))]
 use crate::core::engine::download::{build_download_args, build_download_args_for_direct_stream};
 use crate::core::engine::fast_download::{run_fast_download, FastDownloadError, HydrationState};
-use crate::core::engine::formats::resolve_fast_plan_from_formats;
+use crate::core::engine::formats::{normalize_media_info, resolve_fast_plan_from_formats};
 #[cfg(not(target_os = "android"))]
 use crate::core::engine::metadata::{
     classify_ytdlp_stderr, fetch_public_threads_metadata_fallback, DEFAULT_METADATA_TIMEOUT,
 };
 #[cfg(not(target_os = "android"))]
 use crate::core::engine::progress::{parse_engine_output_line, ParsedEngineLine};
+use crate::core::engine::youtube_fast::{
+    fetch_youtube_metadata_fast, invalidate_visitor_data_cache,
+};
 use crate::core::engine::EngineError;
 #[cfg(not(target_os = "android"))]
 use crate::core::filesystem::finalize_unique_temp_file;
-#[cfg(not(target_os = "android"))]
-use crate::core::models::Platform;
-use crate::core::models::{DownloadProgress, DownloadStatus};
-#[cfg(not(target_os = "android"))]
+use crate::core::models::{DownloadProgress, DownloadStatus, Platform};
 use crate::core::platform::detect_platform_url;
 
 /// Nama channel event Tauri untuk pembaruan progress unduhan real-time.
@@ -215,6 +213,29 @@ impl<'a> MonotonicProgressSink<'a> {
             state: std::sync::Mutex::new(MonotonicProgressState::default()),
         }
     }
+
+    /// Memancarkan ukuran berkas akhir nyata di disk saat unduhan tuntas agar kartu selesai
+    /// selalu menampilkan ukuran file MP4 hasil gabung (bukan ukuran stream audio 40-an MB).
+    #[cfg(not(target_os = "android"))]
+    fn emit_final_disk_size(&self, task_id: &str, disk_bytes: u64) {
+        if disk_bytes == 0 {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.peak_percent = 100.0;
+            st.peak_downloaded = disk_bytes;
+            st.last_total_bytes = Some(disk_bytes);
+        }
+        self.inner.on_progress(DownloadProgress {
+            task_id: task_id.to_string(),
+            percent: 100.0,
+            downloaded_bytes: disk_bytes,
+            total_bytes: Some(disk_bytes),
+            speed_bytes_per_sec: None,
+            eta_seconds: Some(0),
+        });
+    }
 }
 
 impl DownloadEventSink for MonotonicProgressSink<'_> {
@@ -236,13 +257,20 @@ impl DownloadEventSink for MonotonicProgressSink<'_> {
                     progress.total_bytes = st.last_total_bytes;
                 }
             } else {
+                let prev_peak = st.peak_percent;
                 st.peak_percent = clamped;
                 progress.percent = clamped;
                 st.peak_downloaded = st.peak_downloaded.max(progress.downloaded_bytes);
                 progress.downloaded_bytes = st.peak_downloaded;
                 if let Some(tot) = progress.total_bytes.filter(|&b| b > 0) {
-                    st.last_total_bytes = Some(tot);
-                } else if st.last_total_bytes.is_some() {
+                    // Saat `yt-dlp` menyelesaikan stream ke-2 (audio ~43 MB) di 100%,
+                    // jangan menimpa ukuran total stream video utama (~400-800 MB).
+                    let prev_tot = st.last_total_bytes.unwrap_or(0);
+                    if tot >= prev_tot || prev_peak < 5.0 {
+                        st.last_total_bytes = Some(tot);
+                    }
+                }
+                if st.last_total_bytes.is_some() {
                     progress.total_bytes = st.last_total_bytes;
                 }
             }
@@ -256,6 +284,51 @@ impl DownloadEventSink for MonotonicProgressSink<'_> {
 
     fn on_album_saved(&self, task_id: &str, paths: Vec<String>) {
         self.inner.on_album_saved(task_id, paths);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn is_http_403_engine_error(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::ProcessFailed { stderr }
+            if {
+                let lower = stderr.to_ascii_lowercase();
+                lower.contains("http error 403") || lower.contains("403: forbidden")
+            }
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+fn strip_youtube_skip_hls_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--extractor-args"
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.eq_ignore_ascii_case("youtube:skip=hls"))
+        {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+async fn sleep_cancellable(duration: Duration, cancel_token: &mut Option<CancelToken>) -> bool {
+    match cancel_token.as_mut() {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => true,
+            _ = tokio::time::sleep(duration) => false,
+        },
+        None => {
+            tokio::time::sleep(duration).await;
+            false
+        }
     }
 }
 
@@ -277,10 +350,14 @@ pub async fn run_download_with_binary_cancellable(
 
     #[cfg(not(target_os = "android"))]
     let args = build_download_args(options)?;
+    let parsed_target_url = detect_platform_url(&options.url).ok();
+    let is_youtube_url = parsed_target_url
+        .as_ref()
+        .is_some_and(|p| p.platform == Platform::YouTube);
     #[cfg(not(target_os = "android"))]
-    let is_threads_url = detect_platform_url(&options.url)
-        .map(|p| p.platform == Platform::Threads)
-        .unwrap_or(false);
+    let is_threads_url = parsed_target_url
+        .as_ref()
+        .is_some_and(|p| p.platform == Platform::Threads);
 
     if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Ok(cancelled_outcome(task_id, sink));
@@ -370,10 +447,73 @@ pub async fn run_download_with_binary_cancellable(
             Err(FastDownloadError::Cancelled) => {
                 return Ok(cancelled_outcome(task_id, sink));
             }
-            Err(FastDownloadError::FallbackToYtDlp(reason)) => {
+            Err(FastDownloadError::FallbackToYtDlp(mut reason)) => {
                 if cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
                     return Ok(cancelled_outcome(task_id, sink));
                 }
+
+                // Bila CDN YouTube menolak dengan HTTP 403 (sesi `visitorData` jenuh pada playlist
+                // panjang), langsung ganti `visitorData` baru, jeda singkat 1,5 dtk, lalu ambil
+                // URL stream segar dan coba ulang mesin paralel Rust 1x sebelum fallback ke `yt-dlp`.
+                if is_youtube_url && reason.contains("403") {
+                    invalidate_visitor_data_cache();
+                    if sleep_cancellable(Duration::from_millis(1500), &mut cancel_token).await {
+                        return Ok(cancelled_outcome(task_id, sink));
+                    }
+                    if let Some(parsed_yt) = parsed_target_url.as_ref() {
+                        if let Some(vid) = parsed_yt.content_id.as_deref() {
+                            if !parsed_yt.normalized_url.contains("/post/") {
+                                if let Some(fresh_raw) = fetch_youtube_metadata_fast(
+                                    vid,
+                                    &parsed_yt.normalized_url,
+                                    options.proxy_url.as_deref(),
+                                )
+                                .await
+                                {
+                                    let fresh_media = normalize_media_info(&fresh_raw, parsed_yt);
+                                    if let Some(mut fresh_plan) = resolve_fast_plan_from_formats(
+                                        &options.preset,
+                                        &fresh_media.formats,
+                                        &fresh_media.title,
+                                        &fresh_media.id,
+                                        fresh_media.uploader.as_deref(),
+                                        options.audio_quality.unwrap_or_default(),
+                                    ) {
+                                        if let Some(stem) = options
+                                            .custom_filename_stem
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            fresh_plan.filename_stem = stem.to_string();
+                                        }
+                                        match run_fast_download(
+                                            task_id,
+                                            &fresh_plan,
+                                            &options.output_dir,
+                                            options.ffmpeg_location.as_deref(),
+                                            options.proxy_url.as_deref(),
+                                            options.rate_limit.as_deref(),
+                                            sink,
+                                            cancel_token.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(fast_outcome) => return Ok(fast_outcome),
+                                            Err(FastDownloadError::Cancelled) => {
+                                                return Ok(cancelled_outcome(task_id, sink));
+                                            }
+                                            Err(FastDownloadError::FallbackToYtDlp(r2)) => {
+                                                reason = r2;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 #[cfg(target_os = "android")]
                 {
                     let err_msg = format!(
@@ -462,10 +602,29 @@ pub async fn run_download_with_binary_cancellable(
             binary,
             &ytdlp_args,
             staging_pair,
-            sink,
+            &monotonic_sink,
             cancel_token.clone(),
         )
         .await;
+
+        // Pemulihan otomatis HTTP 403 pada YouTube: beri jeda singkat 2,5 dtk lalu ulangi 1x
+        // tanpa `youtube:skip=hls` agar `yt-dlp` dapat beralih ke rute stream alternatif bertanda tangan.
+        if is_youtube_url && outcome.as_ref().is_err_and(is_http_403_engine_error) {
+            invalidate_visitor_data_cache();
+            if sleep_cancellable(Duration::from_millis(2500), &mut cancel_token).await {
+                return Ok(cancelled_outcome(task_id, sink));
+            }
+            let alt_args = strip_youtube_skip_hls_args(&ytdlp_args);
+            outcome = run_download_args_once(
+                task_id,
+                binary,
+                &alt_args,
+                staging_pair,
+                &monotonic_sink,
+                cancel_token.clone(),
+            )
+            .await;
+        }
 
         // Fallback publik Threads: bila yt-dlp gagal dengan Unsupported URL, resolusikan stream
         // MP4 publik dari halaman Threads lalu jalankan yt-dlp pada stream tersebut.
@@ -489,7 +648,7 @@ pub async fn run_download_with_binary_cancellable(
                                     binary,
                                     &direct_args,
                                     staging_pair,
-                                    sink,
+                                    &monotonic_sink,
                                     cancel_token,
                                 )
                                 .await;
@@ -503,6 +662,13 @@ pub async fn run_download_with_binary_cancellable(
         match outcome {
             Ok(ok_outcome) => Ok(ok_outcome),
             Err(engine_err) => {
+                let engine_err = if is_youtube_url && is_http_403_engine_error(&engine_err) {
+                    EngineError::ProcessFailed {
+                        stderr: "YouTube sementara menolak akses unduhan (HTTP 403) karena batas sesi beruntun. Klik coba ulang beberapa saat lagi atau aktifkan Cookies Browser di Pengaturan.".to_string(),
+                    }
+                } else {
+                    engine_err
+                };
                 let message = engine_err.user_message();
                 sink.on_status(DownloadStatusEvent {
                     task_id: task_id.to_string(),
@@ -594,7 +760,7 @@ async fn run_download_args_once(
     binary: &Path,
     args: &[String],
     staging_target: Option<(&Path, &Path)>,
-    sink: &dyn DownloadEventSink,
+    sink: &MonotonicProgressSink<'_>,
     mut cancel_token: Option<CancelToken>,
 ) -> Result<DownloadExecutionOutcome, EngineError> {
     let mut child = match spawn_download_process(binary, args).await {
@@ -742,6 +908,15 @@ async fn run_download_args_once(
             ),
             None => final_output_path,
         };
+
+        if let Some(disk_size) = resolved_output_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .filter(|&b| b > 0)
+        {
+            sink.emit_final_disk_size(task_id, disk_size);
+        }
 
         sink.on_status(DownloadStatusEvent {
             task_id: task_id.to_string(),
@@ -1221,5 +1396,30 @@ mod tests {
             );
         }
         assert!((events.last().unwrap().percent - 100.0).abs() < 0.01);
+        // Stream audio kecil (100 byte) yang selesai belakangan tidak boleh menimpa ukuran video (1000 byte)
+        assert_eq!(events.last().unwrap().total_bytes, Some(1000));
+    }
+
+    #[test]
+    fn strip_youtube_skip_hls_args_removes_only_skip_hls_pair_and_detects_403() {
+        let args = vec![
+            "--newline".to_string(),
+            "--extractor-args".to_string(),
+            "youtube:skip=hls".to_string(),
+            "-f".to_string(),
+            "bv*+ba/b".to_string(),
+        ];
+        assert_eq!(
+            strip_youtube_skip_hls_args(&args),
+            vec![
+                "--newline".to_string(),
+                "-f".to_string(),
+                "bv*+ba/b".to_string()
+            ]
+        );
+        assert!(is_http_403_engine_error(&EngineError::ProcessFailed {
+            stderr: "ERROR: unable to download video data: HTTP Error 403: Forbidden".to_string(),
+        }));
+        assert!(!is_http_403_engine_error(&EngineError::DrmProtected));
     }
 }
