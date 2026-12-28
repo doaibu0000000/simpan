@@ -102,6 +102,30 @@ pub fn build_high_throughput_agent(proxy_url: Option<&str>) -> ureq::Agent {
     finalize_agent(builder)
 }
 
+/// Membangun `ureq::Agent` soket segar tanpa pool Keep-Alive (dipakai khusus saat mengganti
+/// soket TCP yang terdeteksi melambat/throttled atau saat membalap straggler di ekor 99%).
+pub fn build_fresh_socket_agent(proxy_url: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .no_delay(true)
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(12)))
+        .max_redirects(5)
+        .user_agent(USER_AGENT);
+
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(valid_proxy) = validate_proxy_url(raw_proxy) {
+            if let Ok(proxy) = ureq::Proxy::new(&valid_proxy) {
+                builder = builder.proxy(Some(proxy));
+            }
+        }
+    }
+
+    finalize_agent(builder)
+}
+
 /// Mengambil konten teks/HTML publik dengan batas ukuran agar memori tetap sangat ringan.
 pub fn fetch_text_blocking(
     url: &str,
