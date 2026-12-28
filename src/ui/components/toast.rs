@@ -24,8 +24,7 @@ pub fn resolve_completed_toast_label(
     let from_fs_path = output_path
         .map(str::trim)
         .filter(|p| !p.is_empty() && !p.starts_with("content://"))
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|n| n.to_str())
+        .and_then(|p| p.rsplit(['/', '\\']).find(|seg| !seg.trim().is_empty()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -371,10 +370,17 @@ mod tests {
         );
         assert_eq!(
             resolve_completed_toast_label(
-                Some("C:\\Users\\agung\\Downloads\\video_demo.mp4"),
+                Some("C:\\Users\\demo\\Downloads\\video_demo.mp4"),
                 Some("Judul Asli"),
             ),
             "video_demo.mp4"
+        );
+        assert_eq!(
+            resolve_completed_toast_label(
+                Some("/home/demo/Downloads/clip_demo.mp4"),
+                Some("Judul Asli"),
+            ),
+            "clip_demo.mp4"
         );
         assert_eq!(
             resolve_completed_toast_label(Some("content://media/external/downloads/99"), None),
